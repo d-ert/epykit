@@ -9,8 +9,10 @@ CAR length needs a bounded scalar search. No independence fallback is used.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy as np
-from numba import get_num_threads, njit, prange, set_num_threads
+from numba import get_num_threads, njit, prange
 
 from ._regional_gls_masked import (
     _exact_design_fit,
@@ -172,7 +174,7 @@ def discover_prepared(
     smoothed=None,
     boundary_effects=None,
 ):
-    cumulative = np.empty(len(pos))
+    cumulative = np.empty(len(pos)) if smoothed is None else np.empty(0)
     generated_seeds = np.empty(len(pos)) if smoothed is None else np.empty(0)
     seed_values = generated_seeds if smoothed is None else smoothed
     trim_effects = effects if boundary_effects is None else boundary_effects
@@ -181,10 +183,11 @@ def discover_prepared(
 
     for segment in range(len(starts)):
         lo, hi = starts[segment], stops[segment]
-        total = 0.0
-        for j in range(lo, hi):
-            total += effects[j]
-            cumulative[j] = total
+        if smoothed is None:
+            total = 0.0
+            for j in range(lo, hi):
+                total += effects[j]
+                cumulative[j] = total
         first, last, direction = -1, -1, 0
         has_seed = False
         for j in range(lo, hi):
@@ -427,6 +430,132 @@ def _fit(p, yc, h, g):
     return best_length, c, effect, se, best
 
 
+@njit(cache=True, nogil=True)
+def _pack_region_indices(eligible, bounds):
+    """Map eligible-space region bounds to contiguous global indices for zero-waste slicing."""
+    n_elig = 0
+    for i in range(len(eligible)):
+        if eligible[i]:
+            n_elig += 1
+    elig_idx = np.empty(n_elig, dtype=np.int64)
+    pos = 0
+    for i in range(len(eligible)):
+        if eligible[i]:
+            elig_idx[pos] = i
+            pos += 1
+    n_reg = len(bounds)
+    total = 0
+    for r in range(n_reg):
+        total += bounds[r, 1] - bounds[r, 0]
+    packed_idx = np.empty(total, dtype=np.int64)
+    packed_bounds = np.empty((n_reg, 2), dtype=np.int64)
+    offset = 0
+    for r in range(n_reg):
+        lo = bounds[r, 0]
+        hi = bounds[r, 1]
+        k = hi - lo
+        packed_bounds[r, 0] = offset
+        packed_bounds[r, 1] = offset + k
+        for j in range(k):
+            packed_idx[offset + j] = elig_idx[lo + j]
+        offset += k
+    return packed_idx, packed_bounds
+
+
+@njit(cache=True, nogil=True)
+def _row_positive_median(values, valid_mask):
+    """Exact row-wise median of valid entries, matching np.nanmedian."""
+    k, samples = values.shape
+    out = np.empty(k, dtype=np.float64)
+    buf = np.empty(samples, dtype=np.float64)
+    for i in range(k):
+        count = 0
+        for s in range(samples):
+            if valid_mask[i, s]:
+                val = values[i, s]
+                j = count
+                while j > 0 and buf[j - 1] > val:
+                    buf[j] = buf[j - 1]
+                    j -= 1
+                buf[j] = val
+                count += 1
+        if count == 0:
+            out[i] = np.nan
+        elif count & 1:
+            out[i] = buf[count >> 1]
+        else:
+            half = count >> 1
+            out[i] = 0.5 * (buf[half - 1] + buf[half])
+    return out
+
+
+@njit(cache=True, nogil=True)
+def _region_work_weights(bounds, obs_mask):
+    """Estimate per-region fitting cost so heavy masked regions schedule first."""
+    n = len(bounds)
+    samples = obs_mask.shape[0]
+    weights = np.empty(n, dtype=np.int64)
+    masked_count = 0
+    for j in range(n):
+        lo, hi = bounds[j, 0], bounds[j, 1]
+        k = hi - lo
+        is_masked = False
+        for s in range(samples):
+            for col in range(lo, hi):
+                if not obs_mask[s, col]:
+                    is_masked = True
+                    break
+            if is_masked:
+                break
+        if is_masked:
+            masked_count += 1
+            weights[j] = k * k + 1_000_000_000
+        else:
+            weights[j] = k
+    return weights, masked_count
+
+
+@njit(cache=True, nogil=True)
+def _batch_slice(p, yc, h, g, bounds, obs_mask, order, start, stop, result):
+    for idx in range(start, stop):
+        j = order[idx]
+        lo, hi = bounds[j, 0], bounds[j, 1]
+        p_sub = p[lo:hi]
+        yc_sub = yc[:, lo:hi]
+        h_sub = h[lo:hi]
+        mask_sub = obs_mask[:, lo:hi]
+        if np.all(mask_sub):
+            length, c, effect, se, best = _fit(p_sub, yc_sub, h_sub, g)
+        else:
+            length, c, effect, se, best = _fit_masked(p_sub, yc_sub, h_sub, g, mask_sub)
+        result[j, 0] = length
+        result[j, 1] = c
+        result[j, 2] = effect
+        result[j, 3] = se
+        result[j, 4] = best
+
+
+@njit(cache=True, nogil=True)
+def _batch_serial(p, yc, h, g, bounds, obs_mask):
+    result = np.empty((len(bounds), 5))
+    for j in range(len(bounds)):
+        lo, hi = bounds[j, 0], bounds[j, 1]
+        p_sub = p[lo:hi]
+        yc_sub = yc[:, lo:hi]
+        h_sub = h[lo:hi]
+        mask_sub = obs_mask[:, lo:hi]
+        if np.all(mask_sub):
+            length, c, effect, se, best = _fit(p_sub, yc_sub, h_sub, g)
+        else:
+            length, c, effect, se, best = _fit_masked(p_sub, yc_sub, h_sub, g, mask_sub)
+        result[j, 0] = length
+        result[j, 1] = c
+        result[j, 2] = effect
+        result[j, 3] = se
+        result[j, 4] = best
+    return result
+
+
 @njit(cache=True, nogil=True, parallel=True)
 def _batch(p, yc, h, g, bounds, obs_mask):
     result = np.empty((len(bounds), 5))
@@ -495,7 +624,41 @@ def profile_covariance(p, yc, h, g, length, *, obs_mask=None):
     return _profile(p, yc, h, length, _prepare(yc, h, g))
 
 
-def fit_regions(p, yc, h, g, bounds, *, workers=None, obs_mask=None):
+def resolve_workers(workers):
+    previous = get_num_threads()
+    resolved = min(previous, 8) if workers is None else workers
+    if not isinstance(resolved, int) or isinstance(resolved, bool) or resolved < 1:
+        raise ValueError("workers must be a positive integer")
+    return min(resolved, previous)
+
+
+def _schedule_chunks(n_total, masked_count, eff_workers):
+    """Build dynamic micro-batch slices: singletons for heaviest masked regions, larger chunks for light ones."""
+    chunks = []
+    pos = 0
+    # Top heaviest masked regions run individually to prevent tail stragglers.
+    singleton_end = min(masked_count, eff_workers * 4)
+    while pos < singleton_end:
+        chunks.append((pos, pos + 1))
+        pos += 1
+    # Remaining masked regions in small batches.
+    masked_step = max(2, min(8, (masked_count - pos) // (eff_workers * 4) + 1)) if pos < masked_count else 1
+    while pos < masked_count:
+        nxt = min(masked_count, pos + masked_step)
+        chunks.append((pos, nxt))
+        pos = nxt
+    # Complete regions (~20 us each) in larger chunks to minimize Python dispatch overhead.
+    n_complete = n_total - pos
+    if n_complete > 0:
+        complete_step = max(32, min(256, n_complete // (eff_workers * 8) + 1))
+        while pos < n_total:
+            nxt = min(n_total, pos + complete_step)
+            chunks.append((pos, nxt))
+            pos = nxt
+    return chunks
+
+
+def fit_regions(p, yc, h, g, bounds, *, workers=None, obs_mask=None, executor=None):
     p, yc, h, g = _validate(p, yc, h, g)
     mask = _observation_mask(yc, obs_mask)
     bounds = np.asarray(bounds, dtype=np.int64).reshape(-1, 2)
@@ -505,15 +668,32 @@ def fit_regions(p, yc, h, g, bounds, *, workers=None, obs_mask=None):
         or np.any(np.diff(bounds, axis=1) < 2)
     ):
         raise ValueError("Invalid native region boundaries")
-    previous = get_num_threads()
-    workers = min(previous, 8) if workers is None else workers
-    if not isinstance(workers, int) or workers < 1:
-        raise ValueError("workers must be a positive integer")
-    try:
-        set_num_threads(min(workers, previous))
-        result = _batch(p, yc, h, g, bounds, mask)
-    finally:
-        set_num_threads(previous)
+    eff_workers = resolve_workers(workers)
+    n_regions = len(bounds)
+    if n_regions == 0:
+        return np.empty((0, 5), dtype=np.float64)
+    if eff_workers == 1 or n_regions == 1:
+        result = _batch_serial(p, yc, h, g, bounds, mask)
+    else:
+        weights, masked_count = _region_work_weights(bounds, mask)
+        order = np.argsort(weights)[::-1].astype(np.int64)
+        chunks = _schedule_chunks(n_regions, int(masked_count), eff_workers)
+        result = np.empty((n_regions, 5), dtype=np.float64)
+        if executor is not None:
+            futures = [
+                executor.submit(_batch_slice, p, yc, h, g, bounds, mask, order, s, e, result)
+                for s, e in chunks
+            ]
+            for fut in futures:
+                fut.result()
+        else:
+            with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+                futures = [
+                    pool.submit(_batch_slice, p, yc, h, g, bounds, mask, order, s, e, result)
+                    for s, e in chunks
+                ]
+                for fut in futures:
+                    fut.result()
     if not np.isfinite(result).all() or np.any(result[:, 3] <= 0):
         raise ValueError(
             "Degenerate regional covariance; failed fits cannot be omitted from calibration"

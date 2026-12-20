@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 from numba import njit
 
-from ._regional_gls_native import discover_prepared, prepare_discovery
+from ._regional_gls_native import discover_prepared
 
 
 @njit(cache=True, nogil=True)
@@ -39,27 +39,44 @@ def _smooth_tricube(pos, effect, weights, radius, starts, stops):
 
 @njit(cache=True, nogil=True)
 def _distinct_candidates(bounds, effect, tau):
-    scores = np.empty(len(bounds))
-    for j in range(len(bounds)):
+    n_bounds = len(bounds)
+    if n_bounds == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    scores = np.empty(n_bounds)
+    for j in range(n_bounds):
         lo, hi = bounds[j]
-        scores[j] = abs(effect[lo:hi].sum())-tau*(hi-lo)
+        total = 0.0
+        for p in range(lo, hi):
+            total += effect[p]
+        scores[j] = abs(total) - tau * (hi - lo)
     order = np.argsort(scores)[::-1]
     accepted = np.empty_like(bounds)
+    occupied = np.zeros(len(effect), dtype=np.uint8)
     count = 0
     for index in order:
         if scores[index] <= 0:
             continue
         lo, hi = bounds[index]
         overlap = False
-        for previous in range(count):
-            if lo < accepted[previous, 1] and hi > accepted[previous, 0]:
+        for p in range(lo, hi):
+            if occupied[p]:
                 overlap = True
                 break
         if not overlap:
+            for p in range(lo, hi):
+                occupied[p] = 1
             accepted[count, 0], accepted[count, 1] = lo, hi
             count += 1
     result = accepted[:count]
     return result[np.argsort(result[:, 0])]
+
+
+def _prepare_segments(pos, min_cpgs, max_gap):
+    """Split sorted positions into gap-bounded segments with at least min_cpgs."""
+    cuts = np.r_[0, np.flatnonzero(np.diff(pos) > max_gap) + 1, len(pos)]
+    sizes = np.diff(cuts)
+    keep = sizes >= min_cpgs
+    return cuts[:-1][keep], cuts[1:][keep]
 
 
 def discover_multiscale(pos, effects, precision, window_bp, min_effect, min_cpgs,
@@ -70,14 +87,18 @@ def discover_multiscale(pos, effects, precision, window_bp, min_effect, min_cpgs
         raise ValueError("Kernel effects and positive precision must match genomic coordinates")
     if len(pos) < min_cpgs:
         return np.empty((0, 2), dtype=np.int64)
-    geometry = prepare_discovery(pos, window_bp, min_cpgs, max_gap)
+    starts, stops = _prepare_segments(pos, min_cpgs, max_gap)
+    if len(starts) == 0:
+        return np.empty((0, 2), dtype=np.int64)
+    empty_idx = np.empty(0, dtype=np.int64)
     weights = np.minimum(precision / np.median(precision), 4.0)
     radii = sorted({max(1, window_bp//4), max(1, window_bp//2), window_bp})
     candidates = []
     for radius in radii:
-        smooth = _smooth_tricube(pos, effects, weights, radius, geometry[2], geometry[3])
-        bounds = discover_prepared(pos, effects, *geometry, min_effect, min_cpgs, max_gap,
-                                   min_length, boundary_min_effect, smoothed=smooth, boundary_effects=effects)
+        smooth = _smooth_tricube(pos, effects, weights, radius, starts, stops)
+        bounds = discover_prepared(pos, effects, empty_idx, empty_idx, starts, stops, min_effect,
+                                   min_cpgs, max_gap, min_length, boundary_min_effect,
+                                   smoothed=smooth, boundary_effects=effects)
         if len(bounds):
             candidates.append(bounds)
     if not candidates:

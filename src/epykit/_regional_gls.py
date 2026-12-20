@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 from math import comb
 from pathlib import Path
@@ -375,29 +376,145 @@ def _scan_group_effects(beta_clean, valid_flt, labels, min_group_obs):
     return raw, discovery, eligible
 
 
-def _prepare_label_scan(pos, yc, h, mask, beta, valid, labels, min_group_obs,
-                        window_bp, min_cpgs, max_gap, min_length, min_effect, boundary, discovery_method):
+def _discover_label_scan(
+    pos, h, beta, valid, labels, min_group_obs,
+    window_bp, min_cpgs, max_gap, min_length, min_effect, boundary, discovery_method,
+    *, keep_raw=False,
+):
+    """Run support eligibility and region discovery for one label split without copying yc."""
     from ._regional_gls_native import discover_prepared, prepare_discovery
 
-    raw, effects, eligible = _scan_group_effects(beta, valid, labels, min_group_obs)
-    scan_pos, scan_h = pos[eligible], h[eligible]
-    scan_yc, scan_mask = yc[:, eligible], mask[:, eligible]
-    raw, effects = raw[eligible], effects[eligible]
+    case = np.asarray(labels, dtype=float)
+    control = 1.0 - case
+    n_case, n_control = valid @ case, valid @ control
+    mean_case = (beta @ case) / np.maximum(n_case, 1.0)
+    mean_control = (beta @ control) / np.maximum(n_control, 1.0)
+    raw = mean_case - mean_control
+    eligible = (n_case >= min_group_obs) & (n_control >= min_group_obs)
+    all_eligible = bool(eligible.all())
+
+    scan_pos = pos if all_eligible else pos[eligible]
+    raw_e = raw if all_eligible else raw[eligible]
     if discovery_method == "precision_multiscale":
         from ._regional_gls_discovery import discover_multiscale
 
-        case, control = np.asarray(labels, float), 1.0-np.asarray(labels, float)
-        n_case, n_control = valid @ case, valid @ control
-        precision = h*h*n_case*n_control/np.maximum(n_case+n_control, 1.0)
-        bounds = discover_multiscale(scan_pos, raw, precision[eligible], window_bp,
-                                     min_effect, min_cpgs, max_gap, min_length, boundary)
+        precision = h * h * n_case * n_control / np.maximum(n_case + n_control, 1.0)
+        prec_e = precision if all_eligible else precision[eligible]
+        bounds = discover_multiscale(
+            scan_pos, raw_e, prec_e, window_bp,
+            min_effect, min_cpgs, max_gap, min_length, boundary,
+        )
     else:
+        harmonic = 2.0 * n_case * n_control / np.maximum(n_case + n_control, 1.0)
+        full_harmonic = 2.0 * case.sum() * control.sum() / len(case)
+        effects = raw * np.sqrt(np.minimum(harmonic / full_harmonic, 1.0))
+        effects_e = effects if all_eligible else effects[eligible]
         geometry = prepare_discovery(scan_pos, window_bp, min_cpgs, max_gap)
         bounds = discover_prepared(
-            scan_pos, effects, *geometry, min_effect, min_cpgs, max_gap, min_length, boundary,
-            boundary_effects=raw,
+            scan_pos, effects_e, *geometry, min_effect, min_cpgs, max_gap, min_length, boundary,
+            boundary_effects=raw_e,
         )
-    return scan_pos, scan_yc, scan_h, scan_mask, raw, bounds
+    return eligible, all_eligible, (raw_e if keep_raw else None), bounds
+
+
+def _slice_scan_for_regions(pos, yc, h, mask, eligible, all_eligible, bounds):
+    """Slice scan arrays strictly to candidate CpGs when partial eligibility holds."""
+    if all_eligible:
+        return pos, yc, h, mask, bounds
+    if len(bounds) == 0:
+        return pos[:0], yc[:, :0], h[:0], mask[:, :0], bounds
+    if len(bounds) == 1 or bool(np.all(bounds[1:, 0] >= bounds[:-1, 1])):
+        from ._regional_gls_native import _pack_region_indices
+
+        packed_idx, packed_bounds = _pack_region_indices(eligible, bounds)
+        return (
+            pos[packed_idx],
+            yc[:, packed_idx],
+            h[packed_idx],
+            mask[:, packed_idx],
+            packed_bounds,
+        )
+    return pos[eligible], yc[:, eligible], h[eligible], mask[:, eligible], bounds
+
+
+def _slice_scan_inputs(pos, yc, h, mask, eligible, all_eligible):
+    if all_eligible:
+        return pos, yc, h, mask
+    return pos[eligible], yc[:, eligible], h[eligible], mask[:, eligible]
+
+
+def _prepare_label_scan(pos, yc, h, mask, beta, valid, labels, min_group_obs,
+                        window_bp, min_cpgs, max_gap, min_length, min_effect, boundary, discovery_method):
+    eligible, all_eligible, raw_e, bounds = _discover_label_scan(
+        pos, h, beta, valid, labels, min_group_obs,
+        window_bp, min_cpgs, max_gap, min_length, min_effect, boundary, discovery_method,
+        keep_raw=True,
+    )
+    scan_pos, scan_yc, scan_h, scan_mask = _slice_scan_inputs(
+        pos, yc, h, mask, eligible, all_eligible
+    )
+    return scan_pos, scan_yc, scan_h, scan_mask, raw_e, bounds
+
+
+def _discover_chromosome_scans(
+    pos, h_full, beta_clean, valid_flt, labels, representatives,
+    discovery_args, pooled_decoy_covariance, pool,
+):
+    if pooled_decoy_covariance:
+        obs_disc = _discover_label_scan(
+            pos, h_full, beta_clean, valid_flt, labels, *discovery_args, keep_raw=True
+        )
+        return obs_disc, None
+    if pool is not None:
+        obs_fut = pool.submit(
+            _discover_label_scan,
+            pos, h_full, beta_clean, valid_flt, labels, *discovery_args, keep_raw=True,
+        )
+        rep_futs = [
+            pool.submit(
+                _discover_label_scan,
+                pos, h_full, beta_clean, valid_flt, g, *discovery_args, keep_raw=False,
+            )
+            for g in representatives
+        ]
+        return obs_fut.result(), [fut.result() for fut in rep_futs]
+    obs_disc = _discover_label_scan(
+        pos, h_full, beta_clean, valid_flt, labels, *discovery_args, keep_raw=True
+    )
+    rep_discs = [
+        _discover_label_scan(
+            pos, h_full, beta_clean, valid_flt, g, *discovery_args, keep_raw=False
+        )
+        for g in representatives
+    ]
+    return obs_disc, rep_discs
+
+
+def _fit_representative_decoys(
+    pos, yc_full, h_full, valid_mask_t, representatives, rep_discoveries,
+    scan_map, null_scans, representative_scans, workers, pool, record_scan_scores,
+):
+    from ._regional_gls_native import fit_regions
+
+    unique_scores = []
+    for index, (g, (elig, all_elig, _, regions)) in enumerate(
+        zip(representatives, rep_discoveries, strict=True)
+    ):
+        if len(regions) == 0:
+            unique_scores.append(np.empty(0, dtype=np.float64))
+            continue
+        scan_p, scan_y, scan_h, scan_mask, fit_bounds = _slice_scan_for_regions(
+            pos, yc_full, h_full, valid_mask_t, elig, all_elig, regions
+        )
+        fit = fit_regions(
+            scan_p, scan_y, scan_h, g, fit_bounds,
+            workers=workers, obs_mask=scan_mask, executor=pool,
+        )
+        unique_scores.append(fit[:, 2] / fit[:, 3])
+        if record_scan_scores:
+            representative_scans[index].extend(float(v) for v in unique_scores[-1])
+    for j, (index, sign) in enumerate(scan_map):
+        null_scans[j].extend(sign * unique_scores[index])
 
 
 def _validate_regional_settings(window_bp, min_cpgs, max_gap, min_length, min_effect,
@@ -544,163 +661,177 @@ def run_regional_gls(
         cached = _load_regional_cache(cache_paths, key, q_cutoff, workers, selection_column)
         if cached is not None:
             return cached
+    from ._regional_gls_native import _row_positive_median, fit_regions, resolve_workers
+
+    eff_workers = resolve_workers(workers)
     observed, null_scans = [], [[] for _ in assignments]
     representative_scans = [[] for _ in representatives]
     common_support, union_support = {}, {}
 
-    for chrom in chroms:
-        # Optimized Parquet scan and multi-sample common support join
-        frames = []
-        for sample in samples:
-            sample_dir = root / f"sample={sample}" / f"chrom={chrom}"
-            parts = sorted(sample_dir.glob("*.parquet"))
-            if not parts:
-                frames.append(pl.DataFrame(schema={"pos": pl.Int64, "N_meth": pl.Int64, "coverage": pl.Int64}))
+    pool = ThreadPoolExecutor(max_workers=eff_workers) if eff_workers > 1 else None
+    try:
+        for chrom in chroms:
+            # Optimized Parquet scan and multi-sample common support join
+            frames = []
+            for sample in samples:
+                sample_dir = root / f"sample={sample}" / f"chrom={chrom}"
+                parts = sorted(sample_dir.glob("*.parquet"))
+                if not parts:
+                    frames.append(pl.DataFrame(schema={"pos": pl.Int64, "N_meth": pl.Int64, "coverage": pl.Int64}))
+                    continue
+                pattern = str(sample_dir / "*.parquet")
+                frame = (
+                    pl.scan_parquet(pattern)
+                    .select(["pos", "N_meth", "coverage"])
+                    .filter(pl.col("coverage") > 0)
+                    .with_columns(pl.all().cast(pl.Int64))
+                    .collect()
+                )
+                if frame["pos"].n_unique() != len(frame):
+                    raise ValueError(f"Duplicate CpG coordinates in {sample}/{chrom}")
+                frames.append(frame)
+
+            # Only label-independent support is applied to the shared universe.
+            renamed = [
+                f.rename({"N_meth": f"m_{i}", "coverage": f"n_{i}"})
+                for i, f in enumerate(frames)
+            ]
+            res = renamed[0]
+            for f in renamed[1:]:
+                res = res.join(f, on="pos", how="full", coalesce=True)
+
+            m_cols = [f"m_{i}" for i in range(len(samples))]
+            n_cols = [f"n_{i}" for i in range(len(samples))]
+            res = res.with_columns(
+                [pl.col(c).fill_null(0) for c in m_cols + n_cols]
+            )
+
+            # Require >= 2 valid replicates per group (or min(2, group_size)) and >= 50% total sample support
+            min_group_obs = min(2, len(md.control_ids), len(md.treatment_ids))
+            min_total_obs = max(min_group_obs * 2, int(np.ceil(0.5 * len(samples))))
+
+            res = res.filter(
+                pl.sum_horizontal([pl.col(c) > 0 for c in n_cols]) >= min_total_obs
+            ).sort("pos")
+
+            union_support[chrom] = len(res)
+            if len(res) < min_cpgs:
+                common_support[chrom] = len(res)
                 continue
-            pattern = str(sample_dir / "*.parquet")
-            frame = (
-                pl.scan_parquet(pattern)
-                .select(["pos", "N_meth", "coverage"])
-                .filter(pl.col("coverage") > 0)
-                .with_columns(pl.all().cast(pl.Int64))
-                .collect()
+
+            pos = res["pos"].to_numpy()
+
+            m = res.select(m_cols).to_numpy().astype(np.float64)
+            n = res.select(n_cols).to_numpy().astype(np.float64)
+            valid_mask = n > 0
+
+            # Safe arcsin transformation on positive coverage
+            n_safe = np.where(valid_mask, n, 1.0)
+            m_safe = np.where(valid_mask, m, 0.0)
+            y_raw = np.arcsin(2.0 * (m_safe + 0.05) / (n_safe + 0.1) - 1.0)  # (K, S)
+
+            # Precomputed matrices for fast group effect computation with partial-support shrinkage
+            beta_clean = np.where(valid_mask, m_safe / n_safe, 0.0)  # (K, S)
+            valid_flt = valid_mask.astype(np.float64)  # (K, S)
+
+            # Center y_raw at each CpG using ONLY the valid observed samples at that CpG.
+            # Missing entries are set to 0.0 in yc_full so they are 100% exchangeable across
+            # all label permutations g and never leak observed group means into decoy fits!
+            obs_counts = np.maximum(np.sum(valid_mask, axis=1), 1.0)
+            y_locus_mean = np.sum(y_raw * valid_mask, axis=1) / obs_counts
+            y_centered = np.where(valid_mask, y_raw - y_locus_mean[:, None], 0.0).T  # (S, K)
+
+            # Missing sample support is already accounted for in the observed-data
+            # information matrix. Depth weights use only positive observed depths.
+            depth_full = _row_positive_median(n, valid_mask)
+            h_full = np.sqrt(np.maximum(depth_full, 1.0))
+            yc_full = y_centered * h_full
+            valid_mask_t = valid_mask.T
+
+            b_eff = 0.0 if boundary_min_effect is None else float(boundary_min_effect)
+            discovery_args = (
+                min_group_obs, window_bp, min_cpgs, max_gap,
+                min_length, min_effect, b_eff, discovery_method,
             )
-            if frame["pos"].n_unique() != len(frame):
-                raise ValueError(f"Duplicate CpG coordinates in {sample}/{chrom}")
-            frames.append(frame)
 
-        # Only label-independent support is applied to the shared universe.
-        renamed = [
-            f.rename({"N_meth": f"m_{i}", "coverage": f"n_{i}"})
-            for i, f in enumerate(frames)
-        ]
-        res = renamed[0]
-        for f in renamed[1:]:
-            res = res.join(f, on="pos", how="full", coalesce=True)
-
-        m_cols = [f"m_{i}" for i in range(len(samples))]
-        n_cols = [f"n_{i}" for i in range(len(samples))]
-        res = res.with_columns(
-            [pl.col(c).fill_null(0) for c in m_cols + n_cols]
-        )
-
-        # Require >= 2 valid replicates per group (or min(2, group_size)) and >= 50% total sample support
-        min_group_obs = min(2, len(md.control_ids), len(md.treatment_ids))
-        min_total_obs = max(min_group_obs * 2, int(np.ceil(0.5 * len(samples))))
-
-        res = res.filter(
-            pl.sum_horizontal([pl.col(c) > 0 for c in n_cols]) >= min_total_obs
-        ).sort("pos")
-
-        union_support[chrom] = len(res)
-        if len(res) < min_cpgs:
-            common_support[chrom] = len(res)
-            continue
-
-        pos = res["pos"].to_numpy()
-
-        m = res.select(m_cols).to_numpy().astype(np.float64)
-        n = res.select(n_cols).to_numpy().astype(np.float64)
-        valid_mask = n > 0
-
-        # Safe arcsin transformation on positive coverage
-        n_safe = np.where(valid_mask, n, 1.0)
-        m_safe = np.where(valid_mask, m, 0.0)
-        y_raw = np.arcsin(2.0 * (m_safe + 0.05) / (n_safe + 0.1) - 1.0)  # (K, S)
-
-        # Precomputed matrices for fast group effect computation with partial-support shrinkage
-        beta_clean = np.where(valid_mask, m_safe / n_safe, 0.0)  # (K, S)
-        valid_flt = valid_mask.astype(np.float64)  # (K, S)
-
-        # Center y_raw at each CpG using ONLY the valid observed samples at that CpG.
-        # Missing entries are set to 0.0 in yc_full so they are 100% exchangeable across
-        # all label permutations g and never leak observed group means into decoy fits!
-        obs_counts = np.maximum(np.sum(valid_mask, axis=1), 1.0)
-        y_locus_mean = np.sum(y_raw * valid_mask, axis=1) / obs_counts
-        y_centered = np.where(valid_mask, y_raw - y_locus_mean[:, None], 0.0).T  # (S, K)
-
-        # Missing sample support is already accounted for in the observed-data
-        # information matrix. Depth weights use only positive observed depths.
-        n_sorted = np.where(valid_mask, n, np.nan)
-        depth_full = np.nanmedian(n_sorted, axis=1)
-        h_full = np.sqrt(np.maximum(depth_full, 1.0))
-        yc_full = y_centered * h_full
-
-        b_eff = 0.0 if boundary_min_effect is None else float(boundary_min_effect)
-        scan_args = (pos, yc_full, h_full, valid_mask.T, beta_clean, valid_flt)
-        discovery_args = (min_group_obs, window_bp, min_cpgs, max_gap, min_length, min_effect, b_eff, discovery_method)
-        obs_pos, obs_yc, obs_h, obs_mask, obs_effects, obs_regions = _prepare_label_scan(
-            *scan_args, labels, *discovery_args
-        )
-        common_support[chrom] = len(obs_pos)
-        current = []
-        from ._regional_gls_native import fit_regions
-
-        native = fit_regions(obs_pos, obs_yc, obs_h, labels, obs_regions, workers=workers, obs_mask=obs_mask)
-        for (lo, hi), (length, fraction, effect, se, _objective) in zip(
-            obs_regions, native, strict=True
-        ):
-            fit = dict(
-                effect_transformed=float(effect),
-                statistic=float(effect / se),
-                residual_df=int(obs_mask[:, lo:hi].sum() - (hi - lo) - 1),
-                length_scale=float(length),
-                donor_fraction=float(fraction),
-                standard_error=float(se),
-            )
-            mean_diff = float(obs_effects[lo:hi].mean())
-            fit.update(
-                chrom=chrom,
-                start=int(obs_pos[lo]),
-                end=int(obs_pos[hi - 1]) + 1,
-                n_cpgs=hi - lo,
-                mean_meth_diff=mean_diff,
-                n_case=int(labels.sum()),
-                n_control=int(len(labels) - labels.sum()),
-                dmr_type="hyper" if mean_diff > 0 else ("hypo" if mean_diff < 0 else "mixed"),
-            )
-            current.append(fit)
-
-        observed.extend(current)
-        logging.getLogger(__name__).info(
-            "regional_gls %s: %d common CpGs, %d observed candidates", chrom, len(pos), len(current)
-        )
-
-        if pooled_decoy_covariance:
-            logger.warning(
-                "Experimental pooled covariance changes the decoy fitting procedure; nominal calibration is unvalidated"
-            )
-            valid_lens = [f["length_scale"] for f in current if f["length_scale"] > 0]
-            valid_fracs = [f["donor_fraction"] for f in current]
-            chrom_len = float(np.median(valid_lens)) if valid_lens else 50.0
-            chrom_donor = float(np.median(valid_fracs)) if valid_fracs else 0.05
-
-            for j, g in enumerate(assignments):
-                scan_p, scan_y, scan_h, scan_mask, _, regions = _prepare_label_scan(
-                    *scan_args, g, *discovery_args
+            (obs_elig, obs_all, obs_effects, obs_regions), rep_discoveries = (
+                _discover_chromosome_scans(
+                    pos, h_full, beta_clean, valid_flt, labels, representatives,
+                    discovery_args, pooled_decoy_covariance, pool,
                 )
-                for lo, hi in regions:
-                    from ._regional_gls_native import evaluate_covariance
+            )
 
-                    _, effect, se = evaluate_covariance(
-                        scan_p[lo:hi], scan_y[:, lo:hi], scan_h[lo:hi], g,
-                        chrom_len, chrom_donor, obs_mask=scan_mask[:, lo:hi]
+            obs_pos, obs_yc, obs_h, obs_mask, obs_fit_bounds = _slice_scan_for_regions(
+                pos, yc_full, h_full, valid_mask_t, obs_elig, obs_all, obs_regions
+            )
+            common_support[chrom] = len(pos) if obs_all else int(obs_elig.sum())
+            current = []
+
+            native = fit_regions(
+                obs_pos, obs_yc, obs_h, labels, obs_fit_bounds,
+                workers=workers, obs_mask=obs_mask, executor=pool,
+            )
+            for (orig_lo, orig_hi), (lo, hi), (length, fraction, effect, se, _objective) in zip(
+                obs_regions, obs_fit_bounds, native, strict=True
+            ):
+                fit = dict(
+                    effect_transformed=float(effect),
+                    statistic=float(effect / se),
+                    residual_df=int(obs_mask[:, lo:hi].sum() - (hi - lo) - 1),
+                    length_scale=float(length),
+                    donor_fraction=float(fraction),
+                    standard_error=float(se),
+                )
+                mean_diff = float(obs_effects[orig_lo:orig_hi].mean())
+                fit.update(
+                    chrom=chrom,
+                    start=int(obs_pos[lo]),
+                    end=int(obs_pos[hi - 1]) + 1,
+                    n_cpgs=hi - lo,
+                    mean_meth_diff=mean_diff,
+                    n_case=int(labels.sum()),
+                    n_control=int(len(labels) - labels.sum()),
+                    dmr_type="hyper" if mean_diff > 0 else ("hypo" if mean_diff < 0 else "mixed"),
+                )
+                current.append(fit)
+
+            observed.extend(current)
+            logging.getLogger(__name__).info(
+                "regional_gls %s: %d common CpGs, %d observed candidates", chrom, len(pos), len(current)
+            )
+
+            if pooled_decoy_covariance:
+                logger.warning(
+                    "Experimental pooled covariance changes the decoy fitting procedure; nominal calibration is unvalidated"
+                )
+                valid_lens = [f["length_scale"] for f in current if f["length_scale"] > 0]
+                valid_fracs = [f["donor_fraction"] for f in current]
+                chrom_len = float(np.median(valid_lens)) if valid_lens else 50.0
+                chrom_donor = float(np.median(valid_fracs)) if valid_fracs else 0.05
+                scan_args = (pos, yc_full, h_full, valid_mask_t, beta_clean, valid_flt)
+
+                for j, g in enumerate(assignments):
+                    scan_p, scan_y, scan_h, scan_mask, _, regions = _prepare_label_scan(
+                        *scan_args, g, *discovery_args
                     )
-                    if not np.isfinite(effect / se):
-                        raise ValueError("Failed pooled covariance score cannot be dropped")
-                    null_scans[j].append(effect / se)
-        else:
-            unique_scores = []
-            for index, g in enumerate(representatives):
-                scan_p, scan_y, scan_h, scan_mask, _, regions = _prepare_label_scan(
-                    *scan_args, g, *discovery_args
+                    for lo, hi in regions:
+                        from ._regional_gls_native import evaluate_covariance
+
+                        _, effect, se = evaluate_covariance(
+                            scan_p[lo:hi], scan_y[:, lo:hi], scan_h[lo:hi], g,
+                            chrom_len, chrom_donor, obs_mask=scan_mask[:, lo:hi]
+                        )
+                        if not np.isfinite(effect / se):
+                            raise ValueError("Failed pooled covariance score cannot be dropped")
+                        null_scans[j].append(effect / se)
+            else:
+                _fit_representative_decoys(
+                    pos, yc_full, h_full, valid_mask_t, representatives, rep_discoveries,
+                    scan_map, null_scans, representative_scans, workers, pool, record_scan_scores,
                 )
-                fit = fit_regions(scan_p, scan_y, scan_h, g, regions, workers=workers, obs_mask=scan_mask)
-                unique_scores.append(fit[:, 2] / fit[:, 3])
-                if record_scan_scores:
-                    representative_scans[index].extend(float(v) for v in unique_scores[-1])
-            for j, (index, sign) in enumerate(scan_map):
-                null_scans[j].extend(sign * unique_scores[index])
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     observed, meta = calibrate_regions(observed, null_scans, correction=calibration)
     _attach_maximum_scores(observed, null_scans, generated_assignments-len(assignments),

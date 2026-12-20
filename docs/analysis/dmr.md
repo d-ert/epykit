@@ -395,7 +395,7 @@ Parameters marked **keyword-only** must be passed by name.
 | `empirical_strata` | str \| None | `None` | `tile`, `chain_merge` | `md.obs` column defining within-stratum shuffle groups |
 | `fdr_method` | `"max_t"` \| `"region"` | `"max_t"` | `regional_gls` (with `empirical_fdr=True`), `tile`, `chain_merge` | Keyword-only. Permutation FDR construction (`"max_t"` or `"region"`) |
 | `backend` | str | `"sequential"` | `tile` | Keyword-only. `"sequential"`, `"dask"`, or `"ray"` |
-| `n_workers` | int \| None | `None` | `regional_gls`, `tile` | Keyword-only. Native fitting threads (`regional_gls`) or distributed workers (`tile`) |
+| `n_workers` | int \| None | `None` | `regional_gls`, `tile` | Keyword-only. Worker threads for discovery and fitting (`regional_gls`) or distributed workers (`tile`) |
 | `merge_adjacent` | bool | `True` | `tile` | Keyword-only. Merge adjacent significant tiles |
 | `tsv` | str \| bool \| None | `None` | All | Keyword-only. Auto-emits `<analysis_root>/results/dmr.tsv` by default; `False` disables; path string overrides |
 | `csv` | str \| None | `None` | All | Keyword-only. Deprecated alias for `tsv` |

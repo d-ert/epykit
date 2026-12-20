@@ -242,7 +242,7 @@ epykit dmr \
 | `--n-perm INT` | `20` | `regional_gls`, `tile` | Number of balanced label permutations. |
 | `--perm-seed INT` | `42` | `regional_gls`, `tile` | Random seed for label permutations. |
 | `--boundary-min-effect FLOAT` | `None` | `regional_gls` | Optional CpG boundary floor for Kadane edge refinement. |
-| `--n-workers INT` | `None` | `regional_gls` | Worker count for regional fitting. |
+| `--n-workers INT` | `None` | `regional_gls` | Worker threads for discovery and regional fitting. |
 | `--tile-size-bp INT` | `1000` | `tile` | Fixed tile width in bp. |
 | `--min-cpgs-per-tile INT` | `5` | `tile` | Minimum CpGs per tile per sample. |
 | `--test {lr,glm,welch_t,fisher}` | `lr` | `tile` | Statistical test applied to pooled tile counts. |

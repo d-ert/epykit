@@ -45,11 +45,11 @@ End-to-end run on **GSE263850** (6 human hg38 WGBS samples, 3 vs 3, **1.01 GB** 
 | `ep.pp.filter_coverage(md, lo_count=10)` | **7.2 s** | 1.42 GB | 3.4 / 10 cores | Per-sample `≥10×`, `≤99.9%` |
 | `ep.tl.qc(md)` | **0.8 s** | 1.62 GB | 5.0 / 10 cores | Global β, coverage, outlier QC |
 | `ep.tl.dmc(md)` *(`test="lr"`, default)* | **3m 04s** | 4.49 GB | 1.2 / 10 cores | 23.56M CpGs tested (206,151 `q < 0.05`) |
-| `ep.tl.dmr(md)` *(`regional_gls`, 20 perms)* | **2m 51s** | 5.63 GB* | 3.6 / 10 cores | 185,216 candidates → 1,218 DMRs |
+| `ep.tl.dmr(md)` *(`regional_gls`, 20 perms)* | **35.3 s** | 5.63 GB* | 5.5 / 10 cores | 185,216 candidates → 1,218 DMRs |
 | `ep.query.query_region()` *(50 kb locus)* | **13.5 ms** | — | — | 4,207 rows across 6 samples |
-| **Total end-to-end (raw `.cov.gz` → DMCs + DMRs)** | **6m 08s** | **5.63 GB** | — | Complete 6-sample hg38 study |
+| **Total end-to-end (raw `.cov.gz` → DMCs + DMRs)** | **3m 53s** | **5.63 GB** | — | Complete 6-sample hg38 study |
 
-*\*Peak RAM during `tl.dmr` includes the already-materialized 23.56M-row `md.dmc` table retained in memory in the same session. Because `regional_gls` reads directly from `md.store` (no prior `tl.dmc` required), a DMR-only workflow completes from raw `.cov.gz` in ~3 minutes with lower memory, and `ep.tl.dmc(md, materialize=False)` keeps DMC results streamed on disk.*
+*\*Peak RAM during `tl.dmr` includes the already-materialized 23.56M-row `md.dmc` table retained in memory in the same session. Because `regional_gls` reads directly from `md.store` (no prior `tl.dmc` required), a DMR-only workflow completes from raw `.cov.gz` in ~50 seconds with lower memory, and `ep.tl.dmc(md, materialize=False)` keeps DMC results streamed on disk.*
 
 ## Install
 
