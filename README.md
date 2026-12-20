@@ -38,18 +38,19 @@ Analyze full human WGBS cohorts—from raw `.cov.gz` files to 23M+ CpG different
 
 End-to-end run on **GSE263850** (6 human hg38 WGBS samples, 3 vs 3, **1.01 GB** compressed `.cov.gz` / **~5.0 GB** uncompressed, **142.9M** CpG records, `canonical_only=True`) on an **Apple Silicon laptop (10 CPU cores, 16 GB RAM)**, with peak RSS sampled every 50 ms:
 
-| Stage | Wall Time | Peak RAM (RSS) | Effective CPU | Output |
-|---|---:|---:|---:|---|
-| `ep.read_bismark()` *(6 samples, auto `n_jobs`)* | **5.6 s** | 2.10 GB | 8.8 / 10 cores | 142.9M CpG rows → Parquet |
-| `ep.read_bismark()` *(cached rerun)* | **0.02 s** | — | — | Instant manifest reuse |
-| `ep.pp.filter_coverage(md, lo_count=10)` | **7.2 s** | 1.42 GB | 3.4 / 10 cores | Per-sample `≥10×`, `≤99.9%` |
-| `ep.tl.qc(md)` | **0.8 s** | 1.62 GB | 5.0 / 10 cores | Global β, coverage, outlier QC |
-| `ep.tl.dmc(md)` *(`test="lr"`, default)* | **3m 04s** | 4.49 GB | 1.2 / 10 cores | 23.56M CpGs tested (206,151 `q < 0.05`) |
-| `ep.tl.dmr(md)` *(`regional_gls`, 20 perms)* | **35.3 s** | 5.63 GB* | 5.5 / 10 cores | 185,216 candidates → 1,218 DMRs |
-| `ep.query.query_region()` *(50 kb locus)* | **13.5 ms** | — | — | 4,207 rows across 6 samples |
-| **Total end-to-end (raw `.cov.gz` → DMCs + DMRs)** | **3m 53s** | **5.63 GB** | — | Complete 6-sample hg38 study |
+| Stage | Wall Time | Peak RAM (RSS) | Output |
+|---|---:|---:|---|
+| `ep.read_bismark()` *(6 samples, auto `n_jobs`)* | **5.6 s** | 2.10 GB | 142.9M CpG rows → Parquet |
+| `ep.read_bismark()` *(cached rerun)* | **0.02 s** | — | Instant manifest reuse |
+| `ep.pp.filter_coverage(md, lo_count=10)` | **7.2 s** | 1.42 GB | Per-sample `≥10×`, `≤99.9%` |
+| `ep.tl.qc(md)` | **0.8 s** | 1.62 GB | Global β, coverage, outlier QC |
+| `ep.tl.dmc(md)` *(`test="lr"`, default)* | **3m 04s** | 4.49 GB | 23.56M CpGs tested (206,151 `q < 0.05`) |
+| `ep.tl.dmr(md)` *(`regional_gls`, 20 perms)* | **35.3 s** | 3.74 GB* | 185,216 candidates → 1,218 DMRs |
+| `ep.query.query_region()` *(50 kb locus)* | **13.5 ms** | — | 4,207 rows across 6 samples |
+| **Total: DMR-only (raw `.cov.gz` → DMRs)** | **48.9 s** | **3.74 GB** | Ingestion + filter + QC + `regional_gls` |
+| **Total: Full study (+ single-CpG `tl.dmc`)** | **3m 53s** | **5.63 GB**\* | Includes 3m 04s per-CpG `tl.dmc` (23.56M sites) |
 
-*\*Peak RAM during `tl.dmr` includes the already-materialized 23.56M-row `md.dmc` table retained in memory in the same session. Because `regional_gls` reads directly from `md.store` (no prior `tl.dmc` required), a DMR-only workflow completes from raw `.cov.gz` in ~50 seconds with lower memory, and `ep.tl.dmc(md, materialize=False)` keeps DMC results streamed on disk.*
+*\*`regional_gls` reads directly from `md.store` without a prior `tl.dmc` run (3.74 GB standalone peak RSS). Running `tl.dmr` in the same session after an in-memory 23.56M-row `md.dmc` table reaches 5.63 GB peak RSS; pass `ep.tl.dmc(md, materialize=False)` to keep DMC results streamed on disk.*
 
 ## Install
 
