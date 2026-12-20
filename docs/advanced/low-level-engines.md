@@ -5,7 +5,7 @@ The `ep.tl.*` wrappers (`ep.tl.dmc()`, `ep.tl.dmr()`, `ep.tl.qc()`,
 This page documents the lower-level engines they call internally, for custom
 pipelines, benchmarking, or direct store-level control.
 
-!!! warning "1.0 import paths (retained in 1.2)"
+!!! warning "1.0 import paths (retained with deprecation shim)"
     Five low-level DMC functions (`process_chromosomes_dmc`,
     `apply_multiple_testing_correction`, `empirical_fdr_for_dmc`,
     `fisher_exact_vectorized`, `shrink_meth_diff`) were demoted from the
@@ -22,7 +22,7 @@ pipelines, benchmarking, or direct store-level control.
     ```
 
     Top-level `epykit.<name>` access still resolves via a `__getattr__` shim
-    with `DeprecationWarning`; the shim is **retained in 1.2 and scheduled for
+    with `DeprecationWarning`; the shim is **retained in 1.0 and scheduled for
     removal in a future major release**.
 
 ## DMC Engines (`epykit.dmc`)

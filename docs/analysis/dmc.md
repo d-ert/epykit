@@ -153,7 +153,7 @@ when `formula=` / `contrast=` is used) contains:
 | `reject` | bool | Rejection indicator at `alpha = 0.05` from multiple-testing correction |
 | `log2_odds_ratio_pooled` | float | Pooled log2 odds ratio (emitted by `lr`, `fisher`, and `welch_t`) |
 | `coef_treatment_log2` | float | Logit coefficient in log2 units (emitted by `glm` and `glm_contrast`) |
-| `log2_odds_ratio` | float | **Deprecated.** Transitional NaN-filled column retained in 1.2 and scheduled for removal in a future major release. Every `tl.dmc` call emits a `FutureWarning`; use `log2_odds_ratio_pooled` or `coef_treatment_log2`. See [Deprecations](../reference/deprecations.md). |
+| `log2_odds_ratio` | float | **Deprecated.** Transitional NaN-filled column retained in 1.0 and scheduled for removal in a future major release. Every `tl.dmc` call emits a `FutureWarning`; use `log2_odds_ratio_pooled` or `coef_treatment_log2`. See [Deprecations](../reference/deprecations.md). |
 
 Additional optional columns:
 

@@ -158,7 +158,7 @@ def __getattr__(name: str):
 
     Returns the function from the appropriate submodule and emits
     DeprecationWarning pointing users at the new import path. The shim is
-    retained in 1.2 and scheduled for removal in a future major release.
+    retained in 1.0 and scheduled for removal in a future major release.
     """
     if name in _DEMOTED_TO_DMC:
         import warnings

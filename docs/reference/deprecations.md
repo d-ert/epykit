@@ -27,13 +27,10 @@ delimiter: `tsv="out.tsv"` writes tab-delimited text and `tsv="out.csv"`
 writes comma-delimited text. The deprecated `csv` keyword follows the same
 rule (`csv="out.tsv"` still writes tabs). See [Tabular Exports](../export/tables.md).
 
-## Schedule History
+## Schedule Notes
 
-- `log2_odds_ratio` was previously announced for 0.8, 1.1, and 1.2; 1.2
-  retains it and its warning now says "a future major release".
-- The five top-level DMC names demoted in 1.0 were previously announced for
-  removal in 1.2; 1.2 retains the `__getattr__` shim and schedules removal for
-  "a future major release".
+- `log2_odds_ratio` and the five top-level DMC `__getattr__` shims are
+  retained in 1.0 and scheduled for removal in a future major release.
 - `pp.unite()` and `MethylData._analysis_root` are scheduled for 2.0.
 - The `csv*` keyword/CLI aliases and `tl.dmc(use_smoothed=True)` are scheduled
   for future releases.
