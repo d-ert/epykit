@@ -2,95 +2,94 @@
 
 ## Requirements
 
-- Python >= 3.10
-- A C compiler is **not** required; all heavy lifting uses pre-built wheels (polars, numba, pyarrow).
+- Python `>= 3.10` (tested on Python 3.10–3.13).
+- A C compiler is **not** required for the core install; all heavy lifting uses pre-built wheels (`polars`, `numba`, `pyarrow`).
 
 ## Core dependencies
 
 The base install pulls in:
 
-| Package | Purpose |
-|---------|---------|
-| polars | DataFrame engine (lazy scans, predicate pushdown) |
-| pyarrow | Parquet I/O and row-group statistics |
-| numpy | Numeric arrays |
-| scipy | Statistical distributions |
-| numba | JIT-compiled inner loops |
-| bioframe | Genomic interval operations |
-| pyfaidx | FASTA random access |
-| statsmodels | GLM fitting, multiple-testing correction |
-| patsy | Design-matrix formula language |
-| psutil | Memory-aware scheduling |
-| scikit-learn | KNN imputation, PCA |
-| matplotlib | Static plotting backend |
-| seaborn | Statistical plot themes |
+| Package | Version | Purpose |
+|---------|---------|---------|
+| `polars` | `>=1.0,<2` | DataFrame engine (streaming CSV scans, lazy Parquet predicate pushdown) |
+| `pyarrow` | `>=11.0.0` | Parquet I/O and row-group metadata |
+| `numpy` | `>=1.23,<3` | Numeric arrays |
+| `scipy` | `>=1.11` | Statistical distributions and tests |
+| `numba` | `>=0.60` | JIT-compiled inner loops (ingestion dyad merging, regional GLS, smoothing) |
+| `bioframe` | `>=0.7` | Genomic interval operations (annotation, blacklists) |
+| `pandas` | `>=2.0` | Interop with `bioframe` and `statsmodels` |
+| `pyfaidx` | `>=0.7` | Indexed FASTA random access (strand inference) |
+| `statsmodels` | `>=0.14` | Multiple-testing correction and statistical helpers |
+| `patsy` | `>=0.5` | Design-matrix formula language for covariate contrasts |
+| `psutil` | `>=7.2.2` | Memory-aware scheduling |
+| `matplotlib` | `>=3.9.4` | Static plotting backend |
+| `seaborn` | `>=0.13.2` | Statistical plot themes and heatmaps |
+| `scikit-learn` | `>=1.6.1` | PCA and preprocessing utilities |
 
 ## Install from source
 
-Editable install (recommended for development):
-
-```bash
-pip install -e .
-```
-
-Or with [uv](https://github.com/astral-sh/uv):
+With [uv](https://docs.astral.sh/uv/) (recommended):
 
 ```bash
 uv pip install -e .
 ```
 
+Or with `pip`:
+
+```bash
+pip install -e .
+```
+
 ## Optional extras
 
-Install extras with bracket syntax, e.g. `pip install -e ".[report,anndata]"`.
+Install extras with bracket syntax, e.g. `pip install -e ".[report,export]"`:
 
 | Extra | Packages | Purpose |
 |-------|----------|---------|
-| `dev` | pytest, pytest-cov | Testing |
-| `report` | jinja2, plotly | Interactive HTML reports |
-| `export` | pyBigWig | BigWig export |
-| `anndata` | anndata, mudata | AnnData / MuData interop |
-| `viz` | umap-learn, scipy | UMAP embedding |
-| `methylkit` | pysam | methylKit tabix export (Linux/macOS only) |
-| `bam` | pysam | BAM ingestion for ASM / entropy (Linux/macOS only) |
-| `distributed` | dask | Distributed compute via Dask |
-| `ray` | ray | Distributed compute via Ray |
-| `gpu` | cupy-cuda12x | GPU IRLS via CuPy (CUDA 12) |
-| `gpu_jax` | jax[cuda12] | GPU IRLS via JAX (CUDA 12) |
-| `all` | report + export + anndata + viz + distributed | Full feature set (no GPU extras) |
+| `report` | `jinja2>=3.1`, `plotly>=5.20` | Interactive HTML reports (`md.report()`, `epykit report`) |
+| `export` | `pyBigWig>=0.3.22` (Linux/macOS only) | BigWig track export (`md.to_bigwig()`, `epykit export bigwig`) |
+| `distributed` | `dask[distributed]>=2024.1` | Distributed per-chromosome compute via Dask (`backend="dask"`) |
+| `ray` | `ray>=2.9` | Distributed per-chromosome compute via Ray (`backend="ray"`) |
+| `qc` | `diptest` | Optional Hartigan dip-test support for QC checks |
+| `parallel` | `joblib>=1.3` | Process-based permutation parallelism (`perm_n_jobs`) |
+| `all` | `report` + `export` + `distributed` + `qc` + `parallel` | Full optional feature set (excludes `ray`) |
 
-To install everything except GPU extras:
+To install the standard full extra bundle:
 
 ```bash
-pip install -e ".[all]"
+uv pip install -e ".[all]"
 ```
 
-To include development tools (pytest, ruff, mypy live in the `dev`
-dependency group, not in an extra):
+To install `ep.pl.umap()` support, install `umap-learn` separately (`pip install umap-learn`).
+
+### Development & documentation groups
+
+Contributor tools (`pytest`, `pytest-cov`, `mypy`, `ruff`) and docs tooling (`mkdocs`, `mkdocs-material`) live in PEP 735 `[dependency-groups]`, not in user extras:
 
 ```bash
+# Install dev group + all optional extras with uv
 uv sync --group dev --extra all
-```
 
-or, with pip 25.1 or newer:
-
-```bash
+# Or with pip >= 25.1
 pip install -e . --group dev
+
+# Build documentation strictly
+uv run --only-group docs mkdocs build --strict
 ```
 
-!!! note "pysam on Windows"
-    The `methylkit` and `bam` extras depend on pysam, which does not ship
-    Windows wheels. These extras are available on Linux and macOS only.
+!!! note "Platform notes"
+    - **`pyBigWig` on Windows**: `pyBigWig` does not ship Windows wheels, so the `export` extra skips it on `win32`. BedGraph and BED6 exports (`to_bedgraph`, `dmcs_to_bed`, `dmrs_to_bed`) work on all platforms with no extra dependencies.
+    - **Read-only HPC / containers**: On locked-down HPC clusters or Singularity/Apptainer containers where both `site-packages` and `$HOME` are read-only, epykit automatically redirects `NUMBA_CACHE_DIR` to a writable tempdir (`$TMPDIR` / `$SLURM_TMPDIR`) at import time (and falls back to in-memory JIT if no writable directory exists). You can also redirect all transient staging files with `ep.set_tmp_dir("/scratch/tmp")`.
 
 ## CLI
 
-Installing epykit registers a console script:
+Installing epykit registers the `epykit` console script:
 
 ```bash
 epykit --help
 ```
 
-The CLI mirrors the Python API and is suitable for shell pipelines and
-HPC job scripts. See `epykit --help` for subcommands and options.
+See the [CLI reference](../cli/index.md) for all subcommands and options.
 
 ## Verify installation
 

@@ -1,7 +1,10 @@
 # Samplesheet Format
 
-All `ep.read_*` functions take a samplesheet CSV as their first argument. This
-page documents the expected format.
+The three file-list readers (`ep.read_bismark()`, `ep.read_methyldackel()`, and
+`ep.read_combined_strand_bed()`) take a samplesheet CSV as their first argument.
+(`ep.read_nfcore_methylseq()` takes an nf-core run directory and reads a
+two-column `sample_id,group` samplesheet inside it; see
+[Read nf-core/methylseq](../io/read-nfcore.md).)
 
 ## Required columns
 
@@ -9,7 +12,7 @@ page documents the expected format.
 |--------|------|-------------|
 | `sample_id` | string | Unique identifier for each sample. Used as the partition key in the methylstore (`sample=<sample_id>/`). |
 | `group` | string | Group label (e.g. `"tumor"`, `"normal"`, `"KO"`, `"WT"`). Used for treatment/control assignment and multi-group contrasts. |
-| `path` | string | Filesystem path to the input coverage file (Bismark `.cov[.gz]` or MethylDackel `.bedGraph[.gz]`). Absolute or relative to the working directory. |
+| `path` | string | Filesystem path to the input coverage file (Bismark `.cov[.gz]`, MethylDackel `.bedGraph[.gz]`, or 12-column combined-strand `.bed[.gz]`). Absolute or relative to the working directory. |
 
 ## Minimal example
 
@@ -27,8 +30,8 @@ matter; columns are matched by header name.
 
 ## Extra columns (covariates)
 
-Any column beyond the three required ones is preserved on `md.obs` and can be
-used as a GLM covariate in `ep.tl.dmc()`.
+Any column beyond `sample_id`, `group`, and `path` is preserved on `md.obs` and
+can be used as a covariate in `ep.tl.dmc()` or tile-based `ep.tl.dmr()`.
 
 ```csv
 sample_id,group,path,sex,batch,age,donor
@@ -40,21 +43,13 @@ normal_2,normal,/data/normal_2.cov.gz,F,batch_2,55,D002
 normal_3,normal,/data/normal_3.cov.gz,M,batch_1,71,D003
 ```
 
-Use these covariates in the DMC call via the `formula` parameter:
+Use these covariates via `formula` or `covariates`:
 
 ```python
 ep.tl.dmc(md, formula="~ group + age + sex", contrast="group")
-```
-
-Or via the `covariates` convenience parameter:
-
-```python
+# Or in binary mode:
 ep.tl.dmc(md, covariates=["age", "sex"])
-```
-
-Covariates are also available for the tile-based DMR method:
-
-```python
+# Or for tile-based DMRs:
 ep.tl.dmr(md, method="tile", design="~ group + batch", covariates=["batch"])
 ```
 
@@ -62,8 +57,8 @@ ep.tl.dmr(md, method="tile", design="~ group + batch", covariates=["batch"])
 
 ### Binary mode (two groups)
 
-Pass `treatment_group` and `control_group` to designate which group is
-case (treatment=1) and which is control (treatment=0):
+Pass `treatment_group` and `control_group` to designate case (`treatment=1`)
+and control (`treatment=0`):
 
 ```python
 md = ep.read_bismark(
@@ -74,12 +69,12 @@ md = ep.read_bismark(
 )
 ```
 
-Only rows whose `group` column matches one of these two values are included.
-A `treatment` column (integer 0 or 1) is added to `md.obs` automatically.
+Only rows whose `group` column matches one of these two values are included, and
+an integer `treatment` (`0`/`1`) column is added to `md.obs`.
 
 ### Multi-group mode (3+ groups)
 
-Pass `groups=[...]` instead of the treatment/control pair:
+Pass `groups=[...]` instead of `(treatment_group, control_group)`:
 
 ```python
 md = ep.read_bismark(
@@ -89,35 +84,31 @@ md = ep.read_bismark(
 )
 ```
 
-In multi-group mode, no binary `treatment` column is created. Use the
-`formula` and `contrast` parameters in `ep.tl.dmc()` for pairwise or
-joint tests:
+When `groups=[...]` is passed without `treatment_group`, no `treatment` column
+is created (if `treatment_group` is also passed, `treatment` is set to `1` for
+that group and `0` for all others). Use `formula` and `contrast` in
+`ep.tl.dmc()` for joint or pairwise tests:
 
 ```python
 # Joint F-test across all three groups
 ep.tl.dmc(md, formula="~ group", contrast="group")
 
-# Pairwise: KO vs WT
+# Pairwise contrast: KO vs WT
 ep.tl.dmc(md, formula="~ group", contrast="group[T.KO] - group[T.WT]")
 ```
 
 ## Validation
 
-`ep.read_bismark()` validates the samplesheet on load:
+On load, `ep.read_*` validates the samplesheet:
 
-- Raises `ValueError` if any of the three required columns are missing.
-- Raises `ValueError` if the samplesheet contains no rows.
-- Raises `ValueError` if no rows match the requested `treatment_group` /
-  `control_group` or `groups`.
-- Rows whose `group` value does not match the requested groups are silently
-  skipped.
+- Raises `FileNotFoundError` if the samplesheet path does not exist.
+- Raises `ValueError` if the file has no data rows or is missing any of `sample_id`, `group`, `path`.
+- Raises `ValueError` if neither `(treatment_group, control_group)` nor `groups` is provided.
+- Raises `ValueError` if no rows match the requested groups.
+- Rows whose `group` does not match the requested groups are skipped.
 
 ## File format notes
 
-- The CSV must have a header row.
-- Standard Python CSV parsing is used (comma-separated, optional quoting).
-- Paths may be absolute or relative. Relative paths are resolved from the
-  current working directory at the time `ep.read_bismark()` is called.
-- Bismark `.cov` and `.cov.gz` files are both supported. MethylDackel
-  `.bedGraph` and `.bedGraph.gz` files are supported by
-  `ep.read_methyldackel()`.
+- The CSV must have a header row (standard Python `csv.DictReader` parsing).
+- Paths may be absolute or relative to the current working directory.
+- Plain and `.gz`-compressed coverage files are both supported automatically.

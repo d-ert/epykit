@@ -1,76 +1,64 @@
 # Export Overview
 
-epykit provides a range of export functions that convert your methylation data into
-formats compatible with genome browsers, downstream analysis tools, and reporting
-pipelines. All export functions are accessible through the top-level `ep` namespace.
+epykit exports methylation data and differential analysis results to plain-text tables,
+genome browser tracks (IGV / UCSC / JBrowse), and self-contained interactive HTML reports.
 
 ## Export Functions
 
 | Function | Target | Description |
 |----------|--------|-------------|
-| `md.export_tables()` | TSV / CSV | **All result tables** (DMC / DMR / DVC / QC) in one call |
-| `ep.export.dmc_to_tsv()` | TSV / CSV | DMC table (significant or full) |
-| `ep.export.dmr_to_tsv()` | TSV / CSV | DMR table |
-| `ep.export.dvc_to_tsv()` | TSV / CSV | DVC table (significant or full) |
-| `ep.export.qc_to_tsv()` | TSV / CSV | Per-sample QC summary |
-| `ep.to_bedgraph()` | BedGraph | Genome browser track |
-| `ep.to_bigwig()` | BigWig | Compressed genome browser track |
-| `ep.dmcs_to_bed()` | BED | DMC results as BED |
-| `ep.dmrs_to_bed()` | BED | DMR results as BED |
-| `ep.to_anndata()` | AnnData | Sample x site matrix for scverse |
-| `ep.to_mudata()` | MuData | Multi-omics bundle |
-| `ep.to_methylkit_tabix()` | Tabix TSV | methylKit-compatible |
-| `ep.report_multiqc()` | JSON | MultiQC custom content |
-| `md.report()` | HTML | Interactive HTML report |
+| `md.export_tables()` / `ep.export_tables()` | TSV / CSV | Dump all available result tables (DMC / DMR / QC) in one call |
+| `ep.export.dmc_to_tsv()` | TSV / CSV | DMC table (significant or full, with neighbour-combine & annotation support) |
+| `ep.export.dmr_to_tsv()` | TSV / CSV | Full DMR table sorted by `(chrom, start)` |
+| `ep.export.qc_to_tsv()` | TSV / CSV | Per-sample QC summary (`md.obs`) |
+| `ep.to_bedgraph()` / `md.to_bedgraph()` | BedGraph | Per-sample `beta`, `coverage`, or `N_meth` track |
+| `ep.to_bigwig()` / `md.to_bigwig()` | BigWig | Compressed, indexed per-sample BigWig track (requires `pyBigWig`) |
+| `ep.dmcs_to_bed()` / `md.dmcs_to_bed()` | BED6 | Significant DMCs as 6-column BED |
+| `ep.dmrs_to_bed()` / `md.dmrs_to_bed()` | BED6 | DMR calls as 6-column BED |
+| `md.report()` / `ep.generate_report()` | HTML | Single-file interactive Plotly/MultiQC-style dashboard report |
 
-The main analyses (`tl.dmc` / `tl.dmr` / `tl.annotate`) write a human-readable
-TSV to `<analysis_root>/results/` **by default** (`tsv=False` to opt out); the
-others take an opt-in `tsv=` path — see [Tabular Exports](tables.md).
+The main analyses (`ep.tl.dmc`, `ep.tl.dmr`, `ep.tl.annotate`) also auto-emit a
+human-readable TSV to `<analysis_root>/results/` by default (`tsv=False` to disable);
+`ep.tl.qc` takes an opt-in `tsv=` path. See [Tabular Exports](tables.md).
 
 ## Quick Start
 
 ```python
 import epykit as ep
 
-md = ep.read_methyl("samplesheet.csv", store="methylstore/")
+md = ep.load("results/full_analysis")
 
-# Result tables (DMC / DMR / DVC / QC) as TSV -- all at once...
+# Result tables (DMC / DMR / QC) as TSV -- all at once...
 md.export_tables("results/tables")
-# ...or one at a time with full control
+# ...or individually with fine-grained control
 ep.export.dmc_to_tsv(md, "results/dmc.tsv", alpha=0.05)
+ep.export.dmr_to_tsv(md, "results/dmr.tsv")
+ep.export.qc_to_tsv(md, "results/qc.tsv")
 
 # Genome browser tracks
 ep.to_bedgraph(md, sample="tumor_1", output="tumor_1.bedgraph")
 ep.to_bigwig(md, sample="tumor_1", output="tumor_1.bw")
 
-# Differential methylation results
-ep.dmcs_to_bed(md, output="dmcs.bed")
+# Differential calls as BED6
+ep.dmcs_to_bed(md, output="dmcs.bed", alpha=0.05, min_abs_diff=0.1)
 ep.dmrs_to_bed(md, output="dmrs.bed")
 
-# Interoperability
-adata = ep.to_anndata(md)
-mdata = ep.to_mudata(md)
-
-# methylKit cross-validation
-ep.to_methylkit_tabix(md, dir="methylkit_output/")
-
-# Reporting
-ep.report_multiqc(md, dir="multiqc_input/")
+# Interactive HTML report
 md.report("report.html")
 ```
 
 ## Optional Dependencies
 
-Some export targets require optional dependency groups:
+BedGraph, BED6, and TSV/CSV exports work with the base install. BigWig and HTML reports
+use optional dependency groups:
 
 ```bash
-pip install 'epykit[export]'    # pyBigWig (BigWig export)
-pip install 'epykit[anndata]'   # anndata, mudata (scverse formats)
-pip install 'epykit[report]'    # Jinja2, Plotly (HTML report)
+pip install 'epykit[export]'    # pyBigWig (BigWig export; Linux and macOS only)
+pip install 'epykit[report]'    # jinja2, plotly (HTML report)
 ```
 
 ## Pages in This Section
 
 - [Tabular Exports](tables.md) -- DMC / DMR / QC result tables as TSV / CSV
-- [Genome Browser Exports](genome-browsers.md) -- BedGraph, BigWig, BED
-- [HTML Report](html-report.md) -- Interactive HTML report
+- [Genome Browser Exports](genome-browsers.md) -- BedGraph, BigWig, BED6
+- [HTML Report](html-report.md) -- Interactive HTML dashboard report

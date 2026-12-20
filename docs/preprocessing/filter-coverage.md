@@ -1,39 +1,54 @@
 # Filter Coverage
 
-`ep.pp.filter_coverage()` removes methylation sites that have too few reads (unreliable
-estimates) or too many reads (likely mapping artifacts or repeat regions). An optional
-blacklist BED file can be supplied to mask known problematic genomic regions.
+`ep.pp.filter_coverage()` filters each sample independently to remove CpG sites with too
+few reads (noisy methylation estimates), extreme coverage outliers (PCR amplification or
+repeat-mapping artifacts), and optional blacklisted genomic intervals.
 
 ## Function Signature
 
 ```python
-ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9, blacklist_bed=None)
+ep.pp.filter_coverage(
+    md: MethylData,
+    lo_count: int = 10,
+    hi_perc: float = 99.9,
+    blacklist_bed: str | None = None,
+    output_store: str | None = None,
+) -> None
 ```
 
 ## Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `md` | `MethylData` | required | The MethylData object to filter |
-| `lo_count` | `int` | `10` | Minimum total read count. Sites with fewer reads in any sample are removed. |
-| `hi_perc` | `float` | `99.9` | Upper percentile cutoff for coverage. Sites above this percentile (computed per sample) are removed. |
-| `blacklist_bed` | `str` or `None` | `None` | Path to a BED file of regions to exclude (e.g. ENCODE blacklist regions). |
+| `md` | `MethylData` | required | The `MethylData` object to filter in place. |
+| `lo_count` | `int` | `10` | Minimum total read coverage (`coverage >= lo_count`) required for a site within each sample. |
+| `hi_perc` | `float` | `99.9` | Upper coverage cap per sample. Values `> 1` are treated as percentiles (e.g. `99.9` -> quantile `0.999`); values in `(0, 1]` are used directly as quantiles. |
+| `blacklist_bed` | `str \| None` | `None` | Path to a 3+ column BED file of regions to exclude (e.g. ENCODE blacklist). Overlaps are computed via `bioframe`. |
+| `output_store` | `str \| None` | `None` | Override the output directory path. Defaults to `<analysis_root>/.cache/filtered` when `md.analysis_root` is set, else `<md.store>_filtered`. |
 
 ## How It Works
 
-1. **Low-coverage filter** -- For each sample, any site with total coverage (methylated +
-   unmethylated reads) below `lo_count` is marked for removal. A site is removed if it
-   fails the threshold in **any** sample.
+Each sample in `md.store` is filtered **independently**:
 
-2. **High-coverage filter** -- For each sample, the coverage distribution is computed and
-   sites above the `hi_perc` percentile are marked for removal. This catches PCR
-   duplicates and multi-mapping artifacts that inflate coverage at specific loci.
+1. **Per-sample cache check** -- If `<output_store>/sample=<id>/.epykit_filter_manifest.json`
+   matches the upstream sample signature and filter parameters (`lo_count`,
+   `max_coverage_quantile`, `blacklist_bed` signature), that sample is reused as cached.
+2. **Pass 1 (coverage-only scan)** -- Reads only the `coverage` column across all
+   chromosomes of that sample to compute its genome-wide upper cutoff `max_cov` at the
+   requested quantile.
+3. **Pass 2 (per-chromosome filter & write)** -- Reads each chromosome partition once,
+   retains rows satisfying `lo_count <= coverage <= max_cov`, removes sites overlapping
+   `blacklist_bed` (if supplied), and writes Zstd-compressed `part-0.parquet`.
+4. **Update `MethylData`** -- Repoints `md.store` to the filtered store, records filter
+   parameters in `md.uns["filter"]`, stores the total filtered row count in
+   `md.uns["n_sites_filtered"]`, and appends a `"filtered"` entry to
+   `md.uns["_store_history"]` (which sets `md._filtered` to `True`).
 
-3. **Blacklist filter** -- If `blacklist_bed` is provided, any site overlapping a
-   blacklisted region is removed regardless of its coverage.
-
-4. **Output** -- The filtered data is written to a new cached partition and `md.store` is
-   repointed to it.
+!!! note "Per-sample filtering vs. cross-sample alignment"
+    A site that fails coverage filtering in one sample is dropped **only from that sample**,
+    not automatically from other samples. Cross-sample site inclusion is controlled later
+    by [`ep.pp.set_unite_type()`](unite.md) (`"union"` vs. `"intersect"`) and the
+    `min_samples_treatment` / `min_samples_control` parameters on `ep.tl.dmc()`.
 
 ## Usage
 
@@ -42,55 +57,52 @@ ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9, blacklist_bed=None)
 ```python
 import epykit as ep
 
-md = ep.read_bismark("samplesheet.csv", treatment_group="tumor", control_group="normal", assembly="hg38")
+md = ep.read_bismark(
+    "samplesheet.csv",
+    treatment_group="tumor",
+    control_group="normal",
+    assembly="hg38",
+    store_dir="results/methyl_store",
+)
 
-# Remove sites with < 10 reads or in the top 0.1% of coverage
+# Keep sites with >= 10 reads and <= 99.9th percentile coverage (per sample)
 ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9)
 ```
 
-### With a blacklist
+### With an ENCODE blacklist and custom output store
 
 ```python
-# Use the ENCODE blacklist for hg38
 ep.pp.filter_coverage(
     md,
     lo_count=10,
     hi_perc=99.9,
     blacklist_bed="/references/hg38-blacklist.v2.bed",
+    output_store="results/custom_filtered_store",
 )
 ```
 
-### Stricter thresholds for low-coverage experiments
+### Shallower sequencing
 
 ```python
-# For shallow sequencing, a lower minimum may be appropriate
 ep.pp.filter_coverage(md, lo_count=5, hi_perc=99.5)
 ```
 
 ## Choosing Parameters
 
-- **`lo_count=10`** is a widely used default in WGBS literature. It ensures that
-  methylation percentages are estimated from at least 10 observations. For targeted
-  bisulfite sequencing with high depth, you may increase this.
-
-- **`hi_perc=99.9`** removes the top 0.1% of sites by coverage. If your data has
-  substantial PCR duplication, consider lowering this to `99.5` or `99.0`.
-
-- **Blacklists** are especially useful for whole-genome data. The ENCODE blacklist regions
-  are available for hg19, hg38, mm9, and mm10.
-
-## Effect on the MethylData Object
-
-After filtering:
-
-- `md.store` points to the filtered data layer.
-- The number of sites is reduced. The exact count depends on your thresholds and data.
-- No sample-level metadata in `md.obs` is changed.
+- **`lo_count=10`** is a standard WGBS threshold ensuring methylation fractions are based
+  on at least 10 reads. For shallow WGBS (~5x) you can lower this to `5`; for high-depth
+  targeted panels you can raise it.
+- **`hi_perc=99.9`** removes the top 0.1% coverage tail per sample to suppress PCR
+  duplication and repeat-region pileups. Lower to `99.5` or `99.0` if duplication is heavy.
+- **`blacklist_bed`** removes known problematic regions (such as ENCODE blacklists for
+  hg38/mm10) in a single vectorized `bioframe.overlap` call per chromosome.
 
 ## Next Steps
 
-After filtering, proceed to [Normalize Coverage](normalize-coverage.md):
+After filtering, set the site-alignment strategy with [`ep.pp.set_unite_type()`](unite.md)
+(or run optional [`ep.pp.normalize_coverage()`](normalize-coverage.md) first if you plan
+to run tile-based DMR calling on samples with uneven depth):
 
 ```python
-ep.pp.normalize_coverage(md, method="median")
+ep.pp.set_unite_type(md, type="union")
 ```

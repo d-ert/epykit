@@ -1,34 +1,75 @@
 # Aggregate Regions
 
-`ep.pp.aggregate_regions()` collapses per-CpG methylation data into region-level summaries
-using a user-supplied BED file of genomic regions. After aggregation, downstream analysis
-(including `ep.tl.dmc()`) operates on region-level counts rather than individual CpG
-sites.
+`ep.pp.aggregate_regions()` collapses per-CpG methylation counts into region-level counts
+over a user-supplied BED file. After aggregation, `md.store` points to the new region-level
+Parquet store with a schema compatible with the rest of the pipeline, so `ep.tl.dmc(md)`
+tests differential methylation at the region level without any API changes.
 
 ## Function Signature
 
 ```python
-ep.pp.aggregate_regions(md, regions_bed="promoters.bed", min_cpgs_per_region=1)
+ep.pp.aggregate_regions(
+    md: MethylData,
+    regions_bed: str,
+    *,
+    region_id_col: str | None = None,
+    output_store: str | None = None,
+    min_cpgs_per_region: int = 1,
+) -> None
 ```
+
+`region_id_col`, `output_store`, and `min_cpgs_per_region` are **keyword-only**.
 
 ## Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `md` | `MethylData` | required | The MethylData object to aggregate |
-| `regions_bed` | `str` | required | Path to a BED file defining the regions to aggregate over |
-| `min_cpgs_per_region` | `int` | `1` | Minimum number of CpG sites a region must contain to be retained |
+| `md` | `MethylData` | required | The `MethylData` object whose store will be aggregated. |
+| `regions_bed` | `str` | required | Path to a 3-, 4-, 6-, or 12-column tab-separated BED file (0-based half-open `[start, end)`). Comment (`#`), `track`, and `browser` lines are skipped automatically. |
+| `region_id_col` | `str \| None` | `None` | BED column name to use as `region_id` (e.g. `"name"`). Defaults to `"name"` (column 4) if present, otherwise `"{chrom}:{start}-{end}"`. |
+| `output_store` | `str \| None` | `None` | Override the output store path. Defaults to `<analysis_root>/.cache/regions` when `md.analysis_root` is set, else `<md.store>_regions`. |
+| `min_cpgs_per_region` | `int` | `1` | Minimum number of overlapping CpGs required per sample for a region to be emitted. |
 
 ## How It Works
 
-1. **Overlap** -- Each CpG site in the methylstore is intersected with the regions defined
-   in `regions_bed`.
-2. **Sum counts** -- Within each region, `count_methylated` and `count_unmethylated` are
-   summed across all overlapping CpG sites for each sample.
-3. **Filter** -- Regions with fewer than `min_cpgs_per_region` CpGs are dropped.
-4. **Output** -- The aggregated data replaces the per-CpG store. After this step,
-   `md.store` points to region-level data, and all downstream functions (DMC, DMR,
-   plotting) work at the region level.
+1. **Parse BED** -- Reads `regions_bed` into `(chrom, start, end, region_id)` (0-based
+   half-open coordinates).
+2. **Range-join overlaps** -- For each sample and chromosome, performs a Polars inequality
+   join (`pos >= start` and `pos < end`) so every CpG is assigned to **every** region it
+   overlaps, handling nested and overlapping BED features (such as overlapping promoters
+   and gene bodies) accurately.
+3. **Sum counts & filter** -- Groups by `region_id`, sums `N_meth` and `N_unmeth`, computes
+   `coverage = N_meth + N_unmeth` and `n_cpgs`, and drops region rows with
+   `n_cpgs < min_cpgs_per_region`.
+4. **Write region store** -- Writes Zstd-compressed `part-0.parquet` partitions under
+   `sample=<id>/chrom=<c>/` with columns:
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `chrom` | `Utf8` | Chromosome name |
+| `pos` | `Int32` | Region midpoint `(start + end) // 2` |
+| `strand` | `Utf8` | `"*"` |
+| `context` | `Utf8` | Inherited from `md.context` (default `"CpG"`) |
+| `N_meth` | `Int32` | Sum of methylated reads across overlapping CpGs |
+| `N_unmeth` | `Int32` | Sum of unmethylated reads across overlapping CpGs |
+| `coverage` | `Int32` | Rebuilt as `N_meth + N_unmeth` |
+| `sample` | `Utf8` | Sample identifier |
+| `region_id` | `Utf8` | Region identifier (from `region_id_col`, column 4 `name`, or `chrom:start-end`) |
+| `start` | `Int64` | Region 0-based start |
+| `end` | `Int64` | Region 0-based exclusive end |
+| `n_cpgs` | `Int32` | Number of overlapping CpGs in that sample |
+
+5. **Update `MethylData`** -- Repoints `md.store` to the new region store, records
+   `md.uns["regions"]` and `md.uns["n_sites_regions"]`, and appends `"regions"` to
+   `md.uns["_store_history"]`.
+
+!!! note "Zero-CpG regions and re-aggregation"
+    - Regions with zero overlapping CpGs in a sample are not emitted for that sample. Use
+      `ep.pp.set_unite_type(md, type="union")` (and `min_samples_treatment` /
+      `min_samples_control` in `tl.dmc()`) if you want union semantics across samples.
+    - Calling `aggregate_regions()` clears any stale output directory first, and raises a
+      `ValueError` if `output_store` resolves to the current `md.store` (re-aggregate from
+      the pre-region filtered store instead).
 
 ## Usage
 
@@ -37,103 +78,79 @@ ep.pp.aggregate_regions(md, regions_bed="promoters.bed", min_cpgs_per_region=1)
 ```python
 import epykit as ep
 
-md = ep.read_bismark("samplesheet.csv", treatment_group="tumor", control_group="normal", assembly="hg38")
+md = ep.read_bismark(
+    "samplesheet.csv",
+    treatment_group="tumor",
+    control_group="normal",
+    assembly="hg38",
+    store_dir="results/methyl_store",
+)
 ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9)
-ep.pp.normalize_coverage(md)
-ep.pp.set_unite_type(md)
+ep.pp.set_unite_type(md, type="union")
 
-# Aggregate to promoter regions
+# Aggregate CpGs into promoter regions
 ep.pp.aggregate_regions(
     md,
     regions_bed="/references/hg38_promoters.bed",
     min_cpgs_per_region=3,
 )
 
-# DMC now tests promoter-level methylation differences
-ep.tl.dmc(md)
+# tl.dmc now tests each promoter region
+ep.tl.dmc(md, min_samples_treatment=2, min_samples_control=2)
 ```
 
-### Enhancer-level analysis
-
-```python
-ep.pp.aggregate_regions(
-    md,
-    regions_bed="/references/hg38_enhancers.bed",
-    min_cpgs_per_region=5,
-)
-```
-
-### CpG island analysis
+### Enhancers or CpG islands with custom output path
 
 ```python
 ep.pp.aggregate_regions(
     md,
     regions_bed="/references/hg38_cpg_islands.bed",
-    min_cpgs_per_region=10,
+    region_id_col="name",
+    output_store="results/cgi_store",
+    min_cpgs_per_region=5,
 )
 ```
 
 ## BED File Format
 
-The `regions_bed` file should be a standard 3-column (or more) BED file with tab-separated
-fields:
+Tab-separated, no header, 0-based half-open intervals. At least 3 columns (`chrom`, `start`,
+`end`) are required; column 4 (`name`) is used automatically as `region_id` when present:
 
 ```
-chr1    9873    16357
-chr1    28735   29810
-chr1    29320   30081
+chr1    9873    16357   PROM_0001
+chr1    28735   29810   PROM_0002
+chr1    29320   30081   PROM_0003
 ```
 
-At minimum, the first three columns (`chrom`, `start`, `end`) are required. Additional
-columns (name, score, strand, etc.) are ignored during aggregation but a `name` column
-(column 4) will be used as the region identifier if present.
-
-## Choosing min_cpgs_per_region
+## Choosing `min_cpgs_per_region`
 
 | Value | Effect |
 |-------|--------|
-| `1` | Keep all regions that contain at least one CpG. Maximizes the number of testable regions. |
-| `3` | A moderate filter. Removes regions with very sparse CpG coverage where aggregated counts are unreliable. |
-| `5-10` | Stricter. Ensures each region has enough CpG sites for a meaningful methylation estimate. Recommended for CpG islands. |
+| `1` (default) | Keep every region overlapped by at least one CpG. |
+| `3` | Moderate filter; drops sparse regions with only 1--2 CpGs. |
+| `5--10` | Stricter filter suited to CpG islands or broad enhancers. |
 
-Higher values improve the reliability of per-region methylation estimates but reduce the
-number of regions tested.
+## Running Both Per-CpG and Region-Level Analyses
 
-## Use Cases
-
-- **Promoter methylation** -- Test whether promoter-level methylation differs between
-  conditions, which can be more biologically interpretable than individual CpG changes.
-- **Enhancer methylation** -- Assess regulatory region methylation changes.
-- **CpG island / CpG shore analysis** -- Aggregate across defined CpG island boundaries.
-- **Custom regions** -- Any BED file of genomic intervals works, including gene bodies,
-  exons, or regions from ChIP-seq peaks.
-
-## Call Order
-
-Aggregation is optional and should follow the core preprocessing steps:
+Because `aggregate_regions()` repoints `md.store` to the region store, save a checkpoint
+before aggregating if you want both per-CpG and region-level results:
 
 ```python
-ep.pp.filter_coverage(md)       # Required
-ep.pp.normalize_coverage(md)    # Required
-ep.pp.set_unite_type(md)                 # Required
-ep.pp.aggregate_regions(md)     # Optional -- replaces per-CpG data with region-level data
-```
+ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9)
+ep.pp.set_unite_type(md, type="union")
+md.save("results/filtered_checkpoint")
 
-After aggregation, `ep.tl.dmc()` will test regions instead of individual CpG sites. If
-you want both per-CpG and region-level results, run the per-CpG analysis first, save the
-results, then aggregate and run a second analysis:
-
-```python
 # Per-CpG analysis
-ep.pp.filter_coverage(md)
-ep.pp.normalize_coverage(md)
-ep.pp.set_unite_type(md)
-ep.tl.dmc(md)
+ep.tl.dmc(md, min_samples_treatment=2, min_samples_control=2)
 md.save("results/per_cpg_analysis")
 
-# Region-level analysis (re-read or reload to start fresh)
-md = ep.load("results/per_cpg_analysis")
-ep.pp.aggregate_regions(md, regions_bed="promoters.bed", min_cpgs_per_region=3)
-ep.tl.dmc(md)
-md.save("results/promoter_analysis")
+# Region-level analysis starting from the filtered checkpoint
+md_reg = ep.load("results/filtered_checkpoint")
+ep.pp.aggregate_regions(
+    md_reg,
+    regions_bed="promoters.bed",
+    min_cpgs_per_region=3,
+)
+ep.tl.dmc(md_reg, min_samples_treatment=2, min_samples_control=2)
+md_reg.save("results/promoter_analysis")
 ```

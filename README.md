@@ -45,7 +45,7 @@ Requires Python 3.10 or newer. With [uv](https://docs.astral.sh/uv/), install th
 uv pip install -e .
 ```
 
-To include all optional features, such as interactive reports and additional export formats:
+To include optional features (interactive HTML reports, BigWig export, Dask distributed compute, dip-test QC, and joblib parallelism — everything except Ray):
 
 ```bash
 uv pip install -e ".[all]"
@@ -57,7 +57,7 @@ Or use pip instead of uv:
 pip install -e .
 ```
 
-For a source checkout, clone the repository first. See the [installation guide](https://d-ert.github.io/epykit/) for optional features and platform notes.
+For a source checkout, clone the repository first. See the [installation guide](https://d-ert.github.io/epykit/getting-started/installation/) for optional extras, Ray support, and platform notes.
 
 ## Quick start
 
@@ -110,7 +110,6 @@ Available commands include conversion, filtering, DMC/DMR analysis, annotation, 
 
 - [Full documentation and guides](https://d-ert.github.io/epykit/)
 - [Changelog](CHANGELOG.md)
-- [Regional GLS benchmark](docs/regional-gls-benchmark-2026-10-10.md)
 
 ## License
 

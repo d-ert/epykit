@@ -1,51 +1,74 @@
-# Load and Save
+# Save and Load
 
-epykit can persist a `MethylData` object to disk and reload it later, preserving sample
-metadata, analysis results, and the connection to the underlying methylstore.
+epykit can persist a `MethylData` object to disk with `md.save()` and reload it later with
+`ep.load()` (or `MethylData.load()`), preserving sample metadata, analysis tables,
+configuration, and the pointer to the underlying Parquet methylstore.
 
 ## Saving
 
-### md.save()
+### `md.save(path)`
 
 ```python
 md.save("results/my_analysis")
 ```
 
-This writes the current state of the `MethylData` object to the specified directory. If
-the directory does not exist, it is created automatically.
-
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `path` | `str` | required | Directory path where the analysis will be saved |
+| `path` | `str` | required | Target directory name or path (created if absent) |
+
+#### Path Resolution Rules
+
+`md.save()` interprets `path` according to whether it contains directory separators:
+
+- **Path with separators (relative or absolute)** -- e.g. `"results/my_analysis"`,
+  `"./checkpoint"`, or `"/data/run1"`: written **verbatim** to that path, so
+  `ep.load(path)` is always symmetric.
+- **Bare name (no separators) with `md.analysis_root` set** -- e.g. `md.save("final")`:
+  written under `<analysis_root>/results/final` as a project-layout convenience.
+- **Bare name with no `md.analysis_root`** -- written to `./<path>` in the current working
+  directory.
 
 ### What Gets Saved
 
-The save operation writes multiple files capturing different parts of the analysis state:
-
 ```
 results/my_analysis/
-├── obs.parquet                        # Sample-level metadata (names, groups, QC stats)
-├── varm_dmc_lr_annotated.parquet      # Annotated DMC results (if computed)
-├── uns_dmr.parquet                    # DMR results (if computed)
-└── methyldata.json                    # Configuration: assembly, context, store path, parameters
+├── obs.parquet                         # Sample metadata (sample_id, group, covariates, QC)
+├── varm_dmc_lr/                        # DMCStore-backed varm entry (chrom=*.parquet + manifest)
+│   ├── .epykit_dmc_manifest.json
+│   ├── chrom=chr1.parquet
+│   └── ...
+├── varm_dmc_lr_annotated.parquet       # Single-file Parquet for annotated / other varm tables
+├── uns_dmr.parquet                     # Polars DataFrames stored in md.uns
+├── uns_qc_global_methylation.parquet   # (any DataFrame in md.uns -> uns_<key>.parquet)
+└── methyldata.json                     # store path, assembly, context, varm_format, uns
 ```
 
-- **`obs.parquet`** -- The sample observation table containing sample names, group
-  assignments, and any QC or summary statistics added during preprocessing.
-- **`varm_dmc_lr_annotated.parquet`** -- Per-site differential methylation results with
-  genomic annotations. Present only after running a DMC analysis.
-- **`uns_dmr.parquet`** -- Differentially methylated region (DMR) results. Present only
-  after running a DMR analysis.
-- **`methyldata.json`** -- A JSON file recording the assembly, cytosine context, store
-  directory path, and other configuration needed to reconstruct the object.
+- **`obs.parquet`** -- The `md.obs` table (sample IDs, group labels, covariates, and any
+  per-sample QC metrics added by `ep.tl.qc()`).
+- **`varm_<name>/` (directory format)** -- When a `varm` table is backed by an on-disk
+  `DMCStore` (the most recent `ep.tl.dmc()` run, unless `neighbour_combine` added in-memory
+  `pvalue_combined` columns), `save()` hardlinks (or copies across filesystems) the
+  per-chromosome `chrom=*.parquet` files and `.epykit_dmc_manifest.json` directly into
+  `varm_<name>/` and records `"dmcstore"` in `varm_format`. This avoids re-encoding a
+  whole-genome DataFrame in RAM.
+- **`varm_<name>.parquet` (single-file format)** -- Used for annotated DMC tables,
+  neighbour-combined DMC tables, and any other `varm` DataFrames (`varm_format[name] == "parquet"`).
+- **`uns_<key>.parquet`** -- Any Polars DataFrame stored in `md.uns` (such as `dmr`,
+  `qc_global_methylation`, or `qc_coverage_uniformity`) is serialized as
+  `uns_<key>.parquet` and referenced by a `{"__parquet__": "uns_<key>.parquet"}` marker in
+  `methyldata.json`. Transient report caches (`_report_cache`) are omitted on save and
+  recomputed on demand.
+- **`methyldata.json`** -- Stores `store`, `assembly`, `context`, `_analysis_root`,
+  `varm_keys`, `varm_format`, and the JSON-serializable entries of `uns`. Derived state
+  flags (`_filtered`, `_united`, `_smoothed`, `md.state`) are recomputed automatically from
+  `uns` on load.
 
-The underlying Parquet methylstore (the per-sample, per-chromosome files) is **not**
-duplicated. The saved JSON records the path to the existing store, so the store directory
-must remain accessible when reloading.
+The underlying Parquet methylstore (`md.store`) is **not** duplicated; `methyldata.json`
+records its path, so the store directory must remain accessible when reloading.
 
 ## Loading
 
-### ep.load()
+### `ep.load(path)`
 
 ```python
 import epykit as ep
@@ -53,57 +76,58 @@ import epykit as ep
 md = ep.load("results/my_analysis")
 ```
 
-This reconstructs the `MethylData` object from the saved files. The methylstore is
-reconnected using the path recorded in `methyldata.json`.
-
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `path` | `str` | required | Path to the directory created by `md.save()` |
+| `path` | `str` | required | Path to a directory previously written by `md.save()` |
 
-### What Gets Restored
-
-- `md.obs` -- Sample metadata from `obs.parquet`.
-- `md.store` -- Reconnected to the original Parquet methylstore.
-- `md.varm` -- DMC results from `varm_dmc_lr_annotated.parquet` (if present).
-- `md.uns` -- Configuration and DMR results (if present).
+`ep.load()` (equivalent to `MethylData.load(path)`) restores `md.obs`, `md.store`,
+`md.assembly`, `md.context`, `md.analysis_root`, `md.varm` (scanning `varm_<name>/chrom=*.parquet`
+for `"dmcstore"` entries and reading `varm_<name>.parquet` for single-file entries), and
+`md.uns` (reloading every `uns_<key>.parquet` DataFrame).
 
 ## Example Workflow
 
 ```python
 import epykit as ep
 
-# Initial analysis session
+# Initial session
 md = ep.read_bismark(
     samplesheet="samplesheet.csv",
     treatment_group="tumor",
     control_group="normal",
     assembly="hg38",
+    store_dir="results/methyl_store",
 )
 
 ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9)
-ep.pp.normalize_coverage(md)
-ep.pp.set_unite_type(md)
+ep.pp.set_unite_type(md, type="union")
 
-# Save progress before running differential analysis
+# Save a checkpoint before differential analysis
 md.save("results/preprocessed")
 
 # Later, in a new session
 md = ep.load("results/preprocessed")
 
-# Continue from where you left off
-ep.tl.dmc(md)
+ep.tl.dmc(md, min_samples_treatment=2, min_samples_control=2)
 ep.tl.dmr(md)
+ep.tl.annotate(md, gtf="gencode.v44.gtf.gz", cpg_islands="cpg_islands.bed")
 
-# Save the complete analysis
+# Save the full analysis (bare name -> results/methyl_store/results/full_analysis)
+md.save("full_analysis")
+
+# Or save to an explicit path (symmetric with ep.load)
 md.save("results/full_analysis")
 ```
 
+!!! tip "CLI integration"
+    The `epykit report`, `epykit aggregate-regions`, and `epykit export` CLI subcommands
+    all take `--md <saved_dir>` pointing at a directory created by `md.save()`.
+
 ## Notes
 
-- **Store path stability** -- The methylstore directory path is stored as-is. If you move
-  the store after saving, update the path in `methyldata.json` or re-read the data.
-- **Incremental saves** -- Calling `md.save()` again overwrites the previous save at that
-  path. Use different directory names to keep snapshots of intermediate stages.
-- **Portability** -- To share an analysis, copy both the save directory and the methylstore
-  directory. The recipient may need to update the store path in `methyldata.json` if the
-  directory structure differs.
+- **Store path stability** -- `md.store` is stored as-is in `methyldata.json`. If you move
+  the methylstore directory, update `"store"` in `methyldata.json` accordingly.
+- **Overwriting** -- Calling `md.save()` on an existing directory overwrites the saved
+  metadata and tables in place. Use distinct directory names to keep stage snapshots.
+- **Portability** -- To transfer a saved analysis to another machine, copy both the saved
+  `MethylData` directory and the methylstore directory referenced by `methyldata.json`.

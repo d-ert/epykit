@@ -1,341 +1,401 @@
 # DMR Calling
 
-`ep.tl.dmr(md)` aggregates per-CpG test results into differentially methylated
-regions (DMRs). Four methods are available, each suited to different analysis
-scenarios. Results are stored in `md.uns["dmr"]`.
+`ep.tl.dmr(md)` calls differentially methylated regions (DMRs) and stores the
+filtered region table in `md.uns["dmr"]` along with full run metadata in
+`md.uns["dmr_params"]`. Four methods are supported:
+
+- **`"regional_gls"`** (default) -- direct count-store multiscale discovery +
+  CpG-level spatial GLS with analytical donor REML + full-discovery label
+  permutations. Does **not** require a prior `ep.tl.dmc()` run.
+- **`"chain_merge"`** -- DSS `callDMR`-style chaining of significant CpGs from
+  a prior `ep.tl.dmc()` run, with BY multiplicity correction over the complete
+  geometry-admissible interval family.
+- **`"tile"`** -- fixed-width read-pooled tile testing directly from
+  `md.store` (supports covariate designs and permutation FDR).
+- **`"sliding_window"`** -- legacy overlapping-window signed Stouffer
+  combination over a prior `ep.tl.dmc()` result.
 
 ## Basic Usage
 
 ```python
 import epykit as ep
 
-md = ep.read_bismark("samples.csv", treatment_group="tumor",
-                     control_group="normal", assembly="hg38")
+md = ep.read_bismark(
+    "samples.csv",
+    treatment_group="tumor",
+    control_group="normal",
+    assembly="hg38",
+)
 ep.pp.filter_coverage(md)
-ep.pp.normalize_coverage(md)
-ep.pp.set_unite_type(md)
-ep.tl.dmc(md)
 
-# Default: chain_merge (DSS-style)
+# Default: regional_gls directly on md.store (no prior tl.dmc needed)
 ep.tl.dmr(md)
 
-dmrs = md.uns["dmr"]
-print(f"Found {len(dmrs)} DMRs")
+dmrs = md.uns["dmr"]                 # filtered DMR calls (combined_qvalue <= 0.05)
+candidates = md.uns["dmr_candidates"]  # all pre-filter candidate regions
+print(f"Found {len(dmrs):,} DMRs out of {len(candidates):,} candidates")
 ```
+
+By default `tl.dmr` also auto-emits `<analysis_root>/results/dmr.tsv` (pass
+`tsv=False` to disable, or `tsv="path.tsv"` / `tsv="path.csv"` to override).
 
 ## Methods
 
-### chain_merge (default)
+### `regional_gls` (default)
 
-DSS `callDMR`-style contiguous CpG chaining. Walks through the DMC results,
-identifies CpGs that pass the significance and effect-size thresholds, and
-chains consecutive significant CpGs whose gap is within `dis_merge_bp` into
-candidate regions. Regions are then filtered by minimum CpG count, minimum
-span length, and minimum fraction of significant CpGs.
+`method="regional_gls"` operates directly on the per-sample Parquet count store
+(`md.store`) without requiring an upstream DMC table. For each chromosome, it:
 
-Requires a prior `ep.tl.dmc(md)` call.
+1. Loads per-sample `(N_meth, coverage)` counts on a label-independent support
+   universe and applies a variance-stabilising arcsine transform centered per
+   CpG across observed samples.
+2. Runs precision-weighted multiscale tricube effect-based region discovery
+   across radii `{window_bp // 4, window_bp // 2, window_bp}` without requiring
+   individual CpGs to cross a single-CpG p-value gate.
+3. Fits a CpG-level spatial generalized least squares (GLS) model per candidate
+   region with locus intercepts, depth-weighted continuous-AR(1) spatial
+   correlation, and an analytical REML biological donor random effect (Numba
+   native).
+4. Replays full discovery and regional GLS fitting across balanced
+   complementary-orbit label permutations (`n_perm=20` by default) to compute
+   empirical permutation FDP (`combined_qvalue`) and a whole-scan maximum
+   diagnostic (`maxT_pvalue`).
+
+Complete inference results are cached under
+`<analysis_root>/.cache/regional_gls/`, keyed by inputs and parameters, so
+adjusting `min_mean_qvalue` or re-running with identical settings reuses the
+cached candidate table.
 
 ```python
-ep.tl.dmr(md, method="chain_merge")
+# Default regional_gls call
+ep.tl.dmr(md)
 
-# With a preset
-ep.tl.dmr(md, method="chain_merge", preset="strict")
+# Explicit geometry, canonical chromosomes, and stricter boundary floor
+ep.tl.dmr(
+    md,
+    method="regional_gls",
+    window_bp=500,
+    min_cpgs=3,
+    dis_merge_bp=500,
+    minlen_bp=50,
+    min_abs_meth_diff=0.1,
+    boundary_min_effect=0.05,
+    n_perm=20,
+    perm_seed=42,
+    min_mean_qvalue=0.05,
+    n_workers=8,
+    canonical_only=True,
+)
 ```
 
-`chain_merge` is also available from the CLI (added in 1.0), so you don't
-need to drop into Python just to run the DSS-style caller:
+On the CLI:
 
 ```bash
 epykit dmr \
-    --methylstore methylstore/ \
-    --method chain_merge \
-    --dmc-results md/varm/dmc_lr.parquet \
-    --preset strict
+    --methylstore methylstore/.cache/filtered \
+    --samplesheet samples.csv \
+    --treatment-group tumor \
+    --control-group normal \
+    --output results/dmr.parquet \
+    --canonical-only \
+    --n-workers 8
 ```
 
-#### Presets
+Key properties and requirements of `regional_gls`:
 
-Three parameter bundles are available for `chain_merge`. Any explicit kwarg
-passed alongside `preset` overrides the bundled value.
+- **Sample design**: requires independent exchangeable samples with at least 2
+  replicates per group (`design=`, `covariates=`, and `empirical_strata=` raise
+  `NotImplementedError`). Uses `backend="sequential"` with internal thread
+  parallelism controlled by `n_workers` (up to 8 threads by default).
+- **Candidate storage**: filtered calls (`selection_column <= min_mean_qvalue`,
+  or all candidates when `min_mean_qvalue=None`) are stored in `md.uns["dmr"]`;
+  all pre-filter candidates are always preserved in `md.uns["dmr_candidates"]`.
+- **Selection mode**: by default, `min_mean_qvalue` filters `combined_qvalue`
+  (expected decoy discoveries per complete scan divided by observed
+  discoveries, made monotone; empty decoy scans remain in the denominator).
+  Passing `empirical_fdr=True, fdr_method="max_t"` switches selection to
+  `maxT_pvalue <= min_mean_qvalue` (joint all-null whole-scan maximum test
+  including observed/mirror scans).
+- **`combined_pvalue`** is a descriptive pooled selected-region score tail, not
+  an exact per-region randomization p-value.
 
-| Preset | alpha | min_abs_meth_diff | dis_merge_bp | min_cpgs | pct_sig | minlen_bp | Use case |
-|--------|-------|-------------------|--------------|----------|---------|-----------|----------|
-| `"strict"` | 1e-6 | 0.20 | 250 | 5 | 0.5 | 100 | Validation-ready DMRs, low FP tolerance |
-| `"default"` | 1e-4 | 0.10 | 500 | 3 | 0.5 | 50 | Balanced starting point for general WGBS |
-| `"permissive"` | 1e-4 | 0.05 | 1000 | 3 | 0.5 | 50 | Recall-oriented, exploratory analyses |
+### `chain_merge`
+
+DSS `callDMR`-style contiguous CpG chaining over an upstream `ep.tl.dmc(md)`
+result (streaming directly from `md.dmc_store` when available). Consecutive
+significant CpGs separated by at most `dis_merge_bp` are chained and filtered
+by `min_cpgs`, `minlen_bp`, and `pct_sig`, then scored with spatially adjusted
+signed Stouffer's Z.
+
+To account for data-dependent span selection and overlapping hypotheses,
+`chain_merge` applies **Benjamini-Yekutieli (BY) correction over the complete
+geometry-admissible interval family** (all contiguous spans meeting
+`min_cpgs`, `minlen_bp`, and `dis_merge_bp`, with unreported spans assigned
+`p = 1`). This emits `combined_qvalue` and `combined_qvalue_reject`.
 
 ```python
-# Strict preset for validation experiments
+ep.tl.dmc(md)
+ep.tl.dmr(md, method="chain_merge")
 ep.tl.dmr(md, method="chain_merge", preset="strict")
+```
 
-# Permissive preset with custom merge distance
+CLI usage:
+
+```bash
+epykit dmr \
+    --method chain_merge \
+    --dmc-results results/dmc_lr.parquet \
+    --preset strict \
+    --output results/dmr.parquet
+```
+
+#### `chain_merge` Presets (`ep.DMR_PRESETS`)
+
+Three parameter bundles are available for `method="chain_merge"`. Any explicit
+keyword argument passed alongside `preset=` overrides the bundled value.
+
+| Preset | `alpha` | `min_abs_meth_diff` | `dis_merge_bp` | `min_cpgs` | `pct_sig` | `minlen_bp` | Use case |
+|--------|---------|---------------------|----------------|------------|-----------|-------------|----------|
+| `"strict"` | `1e-6` | `0.20` | `250` | `5` | `0.5` | `100` | Validation-ready DMRs, low FP tolerance |
+| `"default"` | `1e-4` | `0.10` | `500` | `3` | `0.5` | `50` | Balanced starting point |
+| `"permissive"` | `1e-4` | `0.05` | `1000` | `3` | `0.5` | `50` | Recall-oriented exploratory runs |
+
+```python
+# Permissive preset with a wider merge distance
 ep.tl.dmr(md, method="chain_merge", preset="permissive", dis_merge_bp=2000)
 ```
 
-!!! tip "Tuning chain_merge"
-    If recall is too low, loosen `dis_merge_bp` first (highest Pareto
-    leverage), then `min_cpgs`. If precision is too low, tighten `alpha`
-    or increase `min_abs_meth_diff`.
+### `tile`
 
-### tile
-
-Read-pooled tile aggregation. Divides the genome into fixed-width tiles,
-pools read counts within each tile, and runs a single test per tile. Does
-**not** require a prior DMC call -- it goes directly to the methylstore.
+Read-pooled fixed-width tile testing directly on `md.store` (no prior
+`ep.tl.dmc()` needed). Aggregates `(N_meth, N_unmeth)` counts per tile, runs a
+single test per tile (supports `test="lr"`, `"glm"`, `"welch_t"`, `"fisher"`,
+plus covariate designs via `design=` / `covariates=`), applies tile-level BH
+correction, and optionally merges adjacent significant tiles of the same
+direction (`merge_adjacent=True`).
 
 ```python
 ep.tl.dmr(md, method="tile", tile_size_bp=500, min_cpgs_per_tile=5)
+
+# Covariate-adjusted tile DMRs
+ep.tl.dmr(md, method="tile", design="~ treatment + batch + age")
 ```
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `tile_size_bp` | 1000 | Tile width in base pairs |
-| `min_cpgs_per_tile` | 5 | Minimum CpGs per tile |
-| `merge_adjacent` | True | Merge adjacent significant tiles |
-| `canonical_only` | False | Keep only the fixed human-style chromosome set (`1`-`22`, `X`, `Y`, `M`/`MT`, with or without `chr`) of the auto-detected partitions; an explicit `chromosomes=` list wins |
+| Tile parameter | Default | Description |
+|----------------|---------|-------------|
+| `tile_size_bp` | `1000` | Tile width in base pairs |
+| `min_cpgs_per_tile` | `5` | Minimum CpGs per tile per sample |
+| `test` | `"auto"` | Tile-level statistical test (forced to `"glm"` when `design`/`covariates` set) |
+| `merge_adjacent` | `True` | Keyword-only. Merge adjacent significant tiles with matching `dmr_type` |
+| `design`, `covariates`, `treatment_col` | `None`, `None`, `"treatment"` | Covariate adjustment for `method="tile"` |
+| `dispersion` | `"site"` | Dispersion estimator for tile testing |
+| `reference` | `"adaptive"` | Reference distribution for tile testing |
+| `backend`, `n_workers` | `"sequential"`, `None` | Keyword-only. Per-chromosome backend (`"sequential"`, `"dask"`, `"ray"`) |
 
-`canonical_only` is a tile-only option because the tile caller enumerates
-the store partitions itself. It filters the auto-detected chromosome list
-before the tile test and the BH correction, uses the same resolved list for
-the observed tiles and every `empirical_fdr` permutation, logs one INFO line
-naming the dropped contigs, and is recorded in `md.uns["dmr_params"]`. An
-explicit `chromosomes=` list, including an empty one, is used verbatim.
-`chain_merge`, `sliding_window` and `segment` work on the DMC table and
-inherit the chromosome universe of the upstream `ep.tl.dmc()` run, so they
-raise `ValueError` on `canonical_only=True`. Filter upstream instead: run
-`ep.tl.dmc(md, canonical_only=True)` (see
-[DMC calling](dmc.md#canonical-chromosomes-only)), ingest with
-`canonical_only=True` (see
-[read_bismark](../io/read-bismark.md#canonical-chromosomes-only)), or
-restrict `ep.tl.dmc(md, chromosomes=...)`. The CLI mirrors this:
-`epykit dmr --method tile --canonical-only` filters, the other methods
-point at `epykit dmc --canonical-only`.
+### `sliding_window`
 
-### sliding_window
-
-Per-CpG signed Stouffer's Z combining within overlapping windows. A legacy
-method that operates on the in-memory DMC table. Faster (no extra I/O) but
-lower-power than tile-based or chain-merge aggregation at typical WGBS coverage.
-
-Requires a prior `ep.tl.dmc(md)` call.
+Legacy overlapping-window caller operating on a prior `ep.tl.dmc(md)` table or
+`DMCStore`. Uses a two-pointer CpG-anchored sweep of width `window_bp` (default
+`500`) requiring at least `min_sites_significant` (default `3`) significant
+CpGs per window and `min_cpgs` (default `5` when `None`) in a merged DMR,
+combining per-CpG raw p-values with signed Stouffer's Z and BH-correcting
+across candidate windows (`combined_qvalue`).
 
 ```python
-ep.tl.dmr(md, method="sliding_window", window_bp=500, step_bp=250)
+ep.tl.dmc(md)
+ep.tl.dmr(md, method="sliding_window", window_bp=500, min_sites_significant=3)
 ```
 
-### segment
+## Canonical Chromosomes (`canonical_only=True`)
 
-Rule-based 3-state segmentation over `meth_diff`. Walks the per-CpG result
-and segments the genome into contiguous hyper / hypo / null runs, then
-filters by minimum CpG count and minimum span. Useful when the spatial
-structure of methylation changes is more complex than chain-merge's
-"contiguous significant CpGs" assumption.
+`canonical_only=True` is supported on the two direct-store callers:
+**`method="regional_gls"`** and **`method="tile"`** (and on the CLI via
+`epykit dmr --method regional_gls --canonical-only` or
+`epykit dmr --method tile --canonical-only`). When `chromosomes=None`, it
+filters the auto-detected store partitions to the fixed human-style chromosome
+set (`1`--`22`, `X`, `Y`, `M`/`MT`, with or without `chr`) before inference and
+shares the exact resolved chromosome list across all permutations. An explicit
+`chromosomes=` list always takes precedence.
 
-Requires a prior `ep.tl.dmc(md)` call.
+The DMC-derived callers (`chain_merge` and `sliding_window`) inherit the
+chromosome universe of the upstream `ep.tl.dmc()` run and raise `ValueError` on
+`canonical_only=True` -- filter upstream via `ep.tl.dmc(md, canonical_only=True)`
+or at ingestion via `ep.read_bismark(..., canonical_only=True)`.
 
-```python
-ep.tl.dmr(md, method="segment")
-```
+## Permutation Empirical FDR (`tile` and `chain_merge`)
 
-!!! note "Renamed from `hmm` in 1.0"
-    Previous releases shipped this engine as `method="hmm"`; the name was
-    misleading because the implementation is rule-based, not an HMM. The
-    underlying segmenter is unchanged. `method="hmm"` was deprecated in
-    0.7.5 with `FutureWarning` and now raises `ValueError` -- use
-    `method="segment"`.
-
-## Empirical FDR
-
-The region-level `qvalue` (tile) and `combined_qvalue` (chain_merge,
-sliding_window, segment) are BH corrections of asymptotic region p-values.
-Adjacent WGBS CpGs are positively correlated and real coverage is
-overdispersed, so these q-values rank regions well but are not a calibrated
-region FDR. Permutation FDR re-runs the caller on shuffled treatment and
-control labels and compares the observed regions with the shuffled (decoy)
-regions. It is available for `tile` and `chain_merge`:
+Asymptotic region scores from `chain_merge`, `tile`, and `sliding_window` can
+still be miscalibrated under CpG correlation or site miscalibration (unlike
+`regional_gls`, which calibrates via full-discovery permutations natively).
+For `method="tile"` and `method="chain_merge"`, pass `empirical_fdr=True` to
+re-run the caller under shuffled treatment/control labels and add
+`empirical_pvalue`, `empirical_qvalue`, and `empirical_fdr_set`:
 
 ```python
 ep.tl.dmr(md, method="tile", empirical_fdr=True, n_perm=100, perm_seed=42)
-ep.tl.dmr(md, method="chain_merge", empirical_fdr=True, n_perm=100, perm_seed=42)
-# md.uns["dmr"] gains empirical_pvalue, empirical_qvalue and empirical_fdr_set
+ep.tl.dmr(md, method="chain_merge", empirical_fdr=True, n_perm=100, fdr_method="region")
 ```
 
-Threshold `empirical_qvalue`, not `qvalue` or `combined_qvalue`, for FDR
-control.
+Threshold `empirical_qvalue`, not `qvalue` or `combined_qvalue`, for
+permutation-based control.
 
-### `fdr_method`: how the empirical FDR is computed
-
-Both callers accept `fdr_method`. The default reproduces the numbers earlier
-releases computed; `"region"` is opt-in.
+### `fdr_method`: `"max_t"` vs `"region"`
 
 | `fdr_method` | Construction | `empirical_pvalue` | `empirical_qvalue` | `empirical_fdr_set` |
 |---|---|---|---|---|
-| `"max_t"` (default) | Westfall-Young min-P. Each permutation contributes its genome-wide minimum null p-value. Controls the family-wise error rate and is very conservative at genome scale under realistic dispersion. | Fraction of permutations whose minimum null p-value is at or below the observed p-value, with a pseudo-count. | BH transform of `empirical_pvalue`. | NaN. |
-| `"region"` | Count-ratio target-decoy FDR (BSmooth, SAM). At each threshold `t`, the mean number of decoy survivors with `p <= t` divided by the number of observed survivors with `p <= t`, made monotone with a suffix minimum and clipped to `[0, 1]`. The overdispersion that inflates both counts cancels in the ratio. | Fraction of pooled decoy survivors with `p` at or below the observed p-value. A diagnostic, not a calibrated per-region p-value. | The count-ratio estimate at the region's own threshold. | `min(mean decoy survivors / observed survivors, 1)`, the set-level estimate. Also stored in `md.uns["dmr_params"]["empirical_fdr_set"]`. |
+| `"max_t"` (default) | Westfall-Young min-P over complete label-shuffled scans. Each permutation contributes one scan-wide minimum p-value (`+inf` for a clean empty scan). | `(1 + #{minima <= obs_p}) / (n_perm + 1)` | Identical to `empirical_pvalue` (compatibility alias; **no second BH transform** is applied because the min-P statistic already adjusts for the full scan). | `NaN` |
+| `"region"` | Count-ratio target-decoy FDR (BSmooth / SAM). Mean decoy survivors with `p <= t` divided by observed survivors with `p <= t`, made monotone via suffix minimum and clipped to `[0, 1]`. | Fraction of pooled decoy survivors with `p <= obs_p` (diagnostic only). | Monotone count-ratio FDR at the region's own threshold. | `min(mean decoy survivors / observed survivors, 1)` (also recorded in `md.uns["dmr_params"]["empirical_fdr_set"]`). |
 
-The two modes treat permutations differently:
+Exact handling of edge cases across permutations:
 
-- `max_t` counts every permutation that produced at least one region,
-  including assignments equal to the observed split or its mirror. Failed
-  permutations and permutations with no region leave the denominator.
-- `region` excludes assignments equal to the observed split or its mirror
-  (their statistics are the observed ones, not null draws) and failed
-  permutations. A permutation that ran cleanly and produced no region counts
-  as zero decoys. When no usable assignment remains, all three columns are
-  NaN and a `UserWarning` is emitted.
-- In both modes an observed region with a non-finite p-value gets NaN in
-  `empirical_pvalue` and `empirical_qvalue`.
-- `n_perm` must be positive; the method and count are validated before the
-  first permutation runs.
+- **`"max_t"`**: Every clean scan, including empty scans (`+inf`), remains in
+  the randomization denominator `n_perm + 1`. If any permutation fails,
+  `RuntimeError` is raised rather than silently dropping failed scans.
+- **`"region"`**: Self/mirror assignments and failed permutations are excluded
+  from the null pool; clean empty scans contribute zero decoys. If zero usable
+  permutations remain, all three columns are `NaN` with a `UserWarning`.
+- Non-finite observed p-values receive `NaN` in both modes and cannot lower
+  finite regions' q-values.
+- `empirical_strata` (column in `md.obs`) restricts shuffles to within-stratum
+  assignments (e.g. paired designs) and raises `ValueError` if missing or
+  incomplete.
+- `empirical_fdr=True` is not supported with covariate designs (`design=` /
+  `covariates=`) or with `method="sliding_window"` (raises
+  `NotImplementedError`). On the CLI, `--empirical-fdr` is supported for
+  `--method regional_gls` (selecting `--fdr-method region|max_t`) and
+  `--method tile`.
 
-```python
-ep.tl.dmr(md, method="tile", empirical_fdr=True, n_perm=100, fdr_method="region")
-sig = md.uns["dmr"].filter(pl.col("empirical_qvalue") < 0.05)
-md.uns["dmr_params"]["empirical_fdr_set"]  # e.g. 0.13
-```
+### `chain_merge` Permutation Replay
 
-`md.uns["dmr_params"]` records `empirical_fdr`, `n_perm`, `perm_seed`,
-`fdr_method` and `empirical_fdr_set` (`None` when the estimate is NaN).
+When `method="chain_merge"` is called with `empirical_fdr=True`, each
+permutation replays the upstream two-group DMC run recorded in `md.uns["dmc"]`
+(`lr`, `welch_t`, or `fisher` only -- GLM, formula/contrast, and
+`use_smoothed=True` DMCs raise `NotImplementedError`) over the exact observed
+chromosome universe into a private temporary store, applies the observed
+`fdr_method`, runs `call_dmr_chain_merge` with identical knobs, and applies
+`min_mean_qvalue`. Use `perm_n_jobs` to parallelise across permutations.
 
-!!! warning "Small cohorts"
-    Permutation FDR needs enough distinct label assignments. At fewer than
-    four samples per group, `fdr_method="region"` emits a `UserWarning`: few
-    shuffles exist, and draws adjacent to the true split leak signal into
-    the null, so the estimate is conservative (biased high). Read it as a
-    floor.
+## Output Columns by Method
 
-!!! note "Calibration evidence"
-    The engine hash gate under `benchmark/` covers selected per-CpG `lr`
-    output only. It does not establish that either permutation construction
-    is calibrated on your data. The
-    [design note](../review/2026-06-08-region-empirical-fdr-design.md)
-    records the real-data comparison that motivated region mode.
+Each caller returns a Polars DataFrame in `md.uns["dmr"]` with method-specific
+columns:
 
-### chain_merge permutations
-
-`method="chain_merge"` replays the observed analysis for every permutation.
-Each permutation recomputes the per-CpG DMC on the shuffled labels with the
-knobs recorded in `md.uns["dmc"]` (test, `unite`, minimum sample counts,
-dispersion, reference, smoothing, separation fallback), over the same
-chromosome universe as the observed DMC, applies the observed
-multiple-testing method, chain-merges with the same preset and knobs, and
-applies the same `min_mean_qvalue` filter. The surviving `combined_pvalue`
-values are the decoys.
-
-Requirements and limits:
-
-- The DMC must be a two-group `lr`, `welch_t` or `fisher` run from
-  `ep.tl.dmc`. GLM, formula and contrast designs, and `use_smoothed=True`
-  are rejected before any permutation.
-- An explicit `chromosomes=` must equal the observed DMC universe. To
-  restrict the scan, rerun `ep.tl.dmc(md, chromosomes=...)` first.
-- `empirical_strata` must name an `md.obs` column that covers every
-  treatment and control sample. A missing or partial column raises instead
-  of falling back to an unrestricted shuffle. The same rule applies to the
-  tile harness.
-- Raw `pvalue` and `qvalue` drive the chain_merge gate, as in the observed
-  run. Neighbour-combined columns from `neighbour_combine=True` are never
-  substituted.
-- Each permutation recomputes a genome-wide DMC, so a whole-genome run with
-  `n_perm=100` takes hours. The cost is logged once at INFO. `perm_n_jobs`
-  parallelises permutations. Each permutation writes its DMC to a private
-  temporary directory and never touches the observed store.
-- The CLI (`epykit dmr --empirical-fdr`) stays tile-only. `sliding_window`
-  and `segment` raise `NotImplementedError`.
-- The per-CpG `empirical_fdr_for_dmc` keeps the min-P construction. Region
-  mode exists only in the DMR API.
-
-!!! note
-    Empirical FDR is not supported with covariate designs because label
-    shuffling invalidates the stratified design.
-
-## Output Columns
-
-The DMR result DataFrame (`md.uns["dmr"]`) contains:
+### `regional_gls` (`md.uns["dmr"]` and `md.uns["dmr_candidates"]`)
 
 | Column | Type | Description |
 |--------|------|-------------|
 | `chrom` | str | Chromosome |
-| `start` | int | Region start (0-based) |
-| `end` | int | Region end |
+| `start`, `end` | int | 0-based half-open region span (`end = last_cpg_pos + 1`) |
 | `n_cpgs` | int | Number of CpGs in the region |
-| `mean_meth_diff` | float | Mean per-CpG methylation difference |
-| `mean_qvalue` | float | Mean per-CpG q-value within the region |
-| `dmr_type` | str | Direction: `"hyper"`, `"hypo"`, or `"mixed"` |
-| `pvalue` | float | Region-level p-value |
-| `qvalue` | float | Region-level q-value |
-| `empirical_pvalue` | float | With `empirical_fdr=True`: permutation p-value (`max_t`) or pooled-null tail fraction (`region`) |
-| `empirical_qvalue` | float | With `empirical_fdr=True`: the permutation FDR to threshold |
-| `empirical_fdr_set` | float | With `empirical_fdr=True`: constant set-level estimate in `region` mode, NaN in `max_t` mode |
+| `mean_meth_diff` | float | Mean raw group methylation difference across CpGs in the region |
+| `effect_transformed` | float | Regional GLS treatment effect on the arcsine-transformed scale |
+| `statistic` | float | Regional GLS *t*-statistic (`effect_transformed / standard_error`) |
+| `residual_df` | int | Residual degrees of freedom (`n_obs_cells - n_cpgs - 1`) |
+| `length_scale` | float | Profiled CAR(1) spatial correlation length scale (bp) |
+| `donor_fraction` | float | Profiled REML biological donor random-effect variance fraction |
+| `standard_error` | float | Regional GLS standard error on the transformed scale |
+| `n_case`, `n_control` | int | Treatment and control group sizes |
+| `combined_pvalue` | float | Descriptive pooled selected-region score tail |
+| `combined_qvalue` | float | Monotone permutation expected-false-count FDP estimate |
+| `maxT_pvalue` | float | Whole-scan maximum permutation p-value (joint all-null diagnostic) |
+| `dmr_type` | str | `"hyper"`, `"hypo"`, or `"mixed"` |
+
+### `chain_merge` and `sliding_window`
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `chrom` | str | Chromosome |
+| `start`, `end` | int | Region start and end coordinates |
+| `n_cpgs` | int | Total CpGs in the region |
+| `n_significant` | int | Number of significant CpGs in the region |
+| `mean_meth_diff` | float | Mean per-CpG `meth_diff` across the region |
+| `combined_pvalue` | float | Combined regional p-value (signed Stouffer's Z; spatially adjusted in `chain_merge`) |
+| `combined_qvalue` | float | Complete-interval-family BY q-value (`chain_merge`) or BH q-value (`sliding_window`) |
+| `combined_qvalue_reject` | bool | `chain_merge` only: `combined_qvalue <= 0.05` |
+| `dmr_type` | str | `"hyper"`, `"hypo"`, or `"mixed"` |
+| `empirical_pvalue`, `empirical_qvalue`, `empirical_fdr_set` | float | Added on `chain_merge` when `empirical_fdr=True` |
+
+### `tile`
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `chrom` | str | Chromosome |
+| `start`, `end` | int | Tile (or merged tile) coordinates |
+| `n_cpgs` | int | CpGs contributing to the tile |
+| `n_case`, `n_control` | int | Treatment and control group sizes |
+| `mean_beta_case`, `mean_beta_control` | float | Group mean tile methylation |
+| `meth_diff` | float | Tile methylation difference (`case - control`) |
+| `log2_odds_ratio` | float | Pooled log2 odds ratio (or log2 GLM coefficient) |
+| `pvalue` | float | Tile-level p-value |
+| `qvalue` | float | Tile-level BH q-value |
+| `dmr_type` | str | `"hyper"` or `"hypo"` |
+| `coef_treatment`, `coef_se` | float | Added when `design=` / `covariates=` uses the GLM backend |
+| `empirical_pvalue`, `empirical_qvalue`, `empirical_fdr_set` | float | Added when `empirical_fdr=True` |
 
 ## DMR Calling Diagnostics
 
 `ep.tl.diagnose_dmr_calling()` compares your DMR results against a reference
-set (e.g., from a published study or another pipeline) and classifies each
-missed reference DMR into an actionable category.
+set (e.g. from a published study) and classifies each reference DMR into one of
+five buckets (requires both `md.varm[dmc_key]` and `md.uns["dmr"]`):
 
 ```python
 import polars as pl
 
-reference = pl.read_csv("published_dmrs.bed", separator="\t",
-                        has_header=False,
-                        new_columns=["chrom", "start", "end"])
+reference = pl.read_csv(
+    "published_dmrs.bed",
+    separator="\t",
+    has_header=False,
+    new_columns=["chrom", "start", "end"],
+)
 
 diag = ep.tl.diagnose_dmr_calling(md, reference_dmrs=reference)
 print(diag["summary"])
 ```
 
-The five diagnostic buckets:
+| Bucket | Meaning | Action |
+|--------|---------|--------|
+| `SUCCESS_OVERLAP` | Current DMRs overlap the reference region | None needed |
+| `H1_NO_CPGS` | Zero CpGs in DMC table inside the reference region | Relax coverage filter or use `ep.pp.set_unite_type(md, type="union")` |
+| `H2_NO_SIG_CPGS` | CpGs present but none reach `q < 0.05` | Consider `method="regional_gls"` (no single-CpG gate) or a higher-power test |
+| `H3a_WEAK_ALPHA` | CpGs reach `q < 0.05` but not `alpha_threshold` (default `1e-5`) | Loosen `alpha` (e.g. `preset="permissive"`) |
+| `H3b_STRUCTURE` | CpGs reach `alpha_threshold` but chain-merge dropped the span | Loosen `dis_merge_bp` first, then `min_cpgs` |
 
-| Bucket | Meaning | Fix |
-|--------|---------|-----|
-| `SUCCESS_OVERLAP` | Our DMR overlaps the reference DMR | None needed |
-| `H1_NO_CPGS` | Zero united CpGs inside the reference region | Relax coverage filter or use `unite(type="union")` |
-| `H2_NO_SIG_CPGS` | CpGs present but none reach q < 0.05 | Need a more powerful test statistic |
-| `H3a_WEAK_ALPHA` | Sig CpGs at q < 0.05 but not at chain-merge alpha | Loosen `alpha` (e.g., `preset="permissive"`) |
-| `H3b_STRUCTURE` | Sig CpGs exist but chain-merge dropped the candidate | Loosen `dis_merge_bp` first, then `min_cpgs` |
+## Key `ep.tl.dmr()` Parameters
 
-```python
-# Example output:
-# DMR-calling diagnostic on 150 reference DMRs:
-#   alpha_threshold = 1e-05  (matches chain-merge alpha)
-#
-#   SUCCESS_OVERLAP       98 (65.3%)  -- already recovered (no fix needed)
-#   H1_NO_CPGS             5 ( 3.3%)  -- no CpGs present -> coverage/unite issue
-#   H2_NO_SIG_CPGS        12 ( 8.0%)  -- no sig CpGs at q<0.05 -> need better test stat
-#   H3a_WEAK_ALPHA        20 (13.3%)  -- sig CpGs but not at alpha -> loosen alpha
-#   H3b_STRUCTURE          15 (10.0%)  -- sig CpGs exist but chain-merge dropped
-```
+Parameters marked **keyword-only** must be passed by name.
 
-## Parameters
-
-### chain_merge Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `preset` | str | None | Parameter bundle: `"strict"`, `"default"`, `"permissive"` |
-| `alpha` | float | 0.05 | Per-CpG significance threshold |
-| `min_abs_meth_diff` | float | 0.1 | Minimum absolute methylation difference |
-| `dis_merge_bp` | int | 500 | Maximum gap (bp) between consecutive sig CpGs |
-| `min_cpgs` | int or None | None | Minimum CpGs in a region. `None` takes the active preset's value, otherwise 5 |
-| `pct_sig` | float | 0.5 | Minimum fraction of significant CpGs |
-| `minlen_bp` | int | 50 | Minimum region span (bp) |
-| `use_q_for_sig` | bool | False | Use q-value instead of p-value for significance |
-| `min_mean_qvalue` | float | 0.05 | Post-hoc DMR-level q-value filter |
-
-### Shared Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `md` | MethylData | required | Analysis object |
-| `method` | str | `"chain_merge"` | DMR method: `"chain_merge"`, `"tile"`, `"sliding_window"`, `"segment"` |
-| `tsv` | str or bool | None | Write the DMR table to this path; auto-derived next to the DMR output when unset. Tab-delimited unless the path ends in `.csv`. Pass `tsv=False` to disable. `csv` is a deprecated alias that emits a `DeprecationWarning`. |
-| `chromosomes` | list | None | Restrict to specific chromosomes (tile method); an explicit list wins over `canonical_only` |
-| `canonical_only` | bool | False | Tile method only: keep the fixed human-style chromosome set of the auto-detected partitions; the other methods raise |
-| `backend` | str | `"sequential"` | Execution backend (tile method only) |
-| `empirical_fdr` | bool | False | Permutation FDR (tile and chain_merge) |
-| `n_perm` | int | 100 | Number of permutations (must be positive) |
-| `perm_seed` | int | 42 | Seed for the label shuffles |
-| `perm_n_jobs` | int | 1 | joblib workers for the permutations |
-| `empirical_strata` | str | None | `md.obs` column that defines shuffle strata; must cover every sample |
-| `fdr_method` | str | `"max_t"` | Permutation FDR construction: `"max_t"` or `"region"` |
+| Parameter | Type | Default | Applies to | Description |
+|-----------|------|---------|------------|-------------|
+| `md` | MethylData | required | All | Analysis object |
+| `method` | str | `"regional_gls"` | All | `"regional_gls"`, `"chain_merge"`, `"tile"`, or `"sliding_window"` |
+| `preset` | str \| None | `None` | `chain_merge` | `"strict"`, `"default"`, or `"permissive"` from `DMR_PRESETS` |
+| `window_bp` | int | `500` | `regional_gls`, `sliding_window` | Discovery multiscale base window / sliding window width (bp) |
+| `step_bp` | int | `250` | `sliding_window` | Retained for compatibility (two-pointer sweep is CpG-anchored) |
+| `min_cpgs` | int \| None | `None` | `regional_gls`, `chain_merge`, `sliding_window` | `None` resolves to `3` (`regional_gls`), preset value or `5` (`chain_merge`), or `5` (`sliding_window`) |
+| `dis_merge_bp` | int | `500` | `regional_gls`, `chain_merge` | Maximum bp gap between consecutive CpGs in a region |
+| `minlen_bp` | int | `50` | `regional_gls`, `chain_merge` | Minimum region length in bp |
+| `min_abs_meth_diff` | float | `0.1` | All | Minimum absolute methylation difference |
+| `boundary_min_effect` | float \| None | `None` | `regional_gls` | Optional boundary CpG effect floor (`0 < boundary_min_effect <= min_abs_meth_diff`) |
+| `min_mean_qvalue` | float \| None | `0.05` | All | Post-hoc region q-value cutoff (`None` keeps all candidates) |
+| `alpha` | float | `0.05` | `chain_merge`, `tile`, `sliding_window` | Per-CpG / per-tile significance threshold |
+| `pct_sig` | float | `0.5` | `chain_merge` | Minimum fraction of significant CpGs in a span |
+| `use_q_for_sig` | bool | `False` | `chain_merge` | Gate CpG significance on `qvalue` instead of `pvalue` |
+| `min_sites_significant` | int | `3` | `sliding_window` | Minimum significant CpGs per window |
+| `tile_size_bp`, `min_cpgs_per_tile` | int, int | `1000`, `5` | `tile` | Tile width and minimum CpGs per tile |
+| `test`, `dispersion`, `reference` | str | `"auto"`, `"site"`, `"adaptive"` | `tile` | Tile-level statistical engine knobs |
+| `design`, `covariates`, `treatment_col` | | `None`, `None`, `"treatment"` | `tile` | Covariate adjustment for tile testing |
+| `chromosomes` | list[str] \| None | `None` | `regional_gls`, `tile`, `chain_merge` (perm check) | Restrict to specific chromosomes (overrides `canonical_only`) |
+| `canonical_only` | bool | `False` | `regional_gls`, `tile` | Keyword-only. Keep human-style canonical chromosomes of auto-detected partitions |
+| `min_samples_treatment`, `min_samples_control` | int | `None` (0), `0` | `tile` | Minimum covered replicates per tile |
+| `allow_n1` | bool | `False` | `tile` | Permit `n = 1` per group (anti-conservative Fisher fallback) |
+| `empirical_fdr` | bool | `False` | `regional_gls` (`max_t` toggle), `tile`, `chain_merge` | Enable permutation FDR / `max_t` selection |
+| `n_perm` | int | `20` | `regional_gls`, `tile`, `chain_merge` | Number of label permutations |
+| `perm_seed` | int | `42` | `regional_gls`, `tile`, `chain_merge` | RNG seed for label permutations |
+| `perm_n_jobs` | int | `1` | `tile`, `chain_merge` | Parallel workers for permutation replay |
+| `empirical_strata` | str \| None | `None` | `tile`, `chain_merge` | `md.obs` column defining within-stratum shuffle groups |
+| `fdr_method` | `"max_t"` \| `"region"` | `"max_t"` | `regional_gls` (with `empirical_fdr=True`), `tile`, `chain_merge` | Keyword-only. Permutation FDR construction (`"max_t"` or `"region"`) |
+| `backend` | str | `"sequential"` | `tile` | Keyword-only. `"sequential"`, `"dask"`, or `"ray"` |
+| `n_workers` | int \| None | `None` | `regional_gls`, `tile` | Keyword-only. Native fitting threads (`regional_gls`) or distributed workers (`tile`) |
+| `merge_adjacent` | bool | `True` | `tile` | Keyword-only. Merge adjacent significant tiles |
+| `tsv` | str \| bool \| None | `None` | All | Keyword-only. Auto-emits `<analysis_root>/results/dmr.tsv` by default; `False` disables; path string overrides |
+| `csv` | str \| None | `None` | All | Keyword-only. Deprecated alias for `tsv` |

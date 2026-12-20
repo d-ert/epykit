@@ -2,14 +2,14 @@
 
 This tutorial walks through a complete WGBS analysis from samplesheet
 preparation to exported results. Each step builds on the previous one. By the
-end you will have annotated DMRs, publication-ready plots, and an interactive
-HTML report.
+end you will have annotated DMCs and DMRs, publication-ready plots, genome
+browser tracks, and a self-contained HTML report.
 
 ## 1. Prepare the Samplesheet
 
-Create a CSV with at least `sample_id`, `group`, and `path`. Add any covariates
-(age, sex, batch) as extra columns -- they are carried through the entire
-pipeline and available for covariate-adjusted analysis.
+Create a CSV with at least `sample_id`, `group`, and `path`. Any extra columns
+(`age`, `sex`, `batch`) are carried onto `md.obs` and are available for
+covariate-adjusted modelling.
 
 ```csv
 sample_id,group,path,age,sex,batch
@@ -38,28 +38,32 @@ md = ep.read_bismark(
 )
 ```
 
-This converts each Bismark coverage file into a partitioned Parquet methylstore
-and returns a `MethylData` object. For MethylDackel output, use
-`ep.read_methyldackel()` with the same interface.
+This converts each Bismark coverage file into partitioned Parquet files under
+`methylstore/.cache/raw/` and returns a `MethylData` object. For MethylDackel
+or 12-column combined-strand BED output, use `ep.read_methyldackel()` or
+`ep.read_combined_strand_bed()` with the same interface.
 
 ## 3. Preprocessing
 
-Apply the standard preprocessing pipeline in order: filter, normalize, unite.
+Filter low- and extreme-coverage sites and record the site-alignment strategy:
 
 ```python
-# Remove low- and high-coverage sites
+# Remove low- and extreme-coverage sites -> writes methylstore/.cache/filtered/
 ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9)
 
-# Equalise per-sample coverage depth
-ep.pp.normalize_coverage(md)
+# Optional: equalise per-sample depth -> writes methylstore/.cache/normalized/
+# (mainly useful before tile-based DMR calling when depth is strongly imbalanced)
+# ep.pp.normalize_coverage(md)
 
-# Align site sets across samples
+# Record lazy site-alignment strategy for downstream DMC calling
 ep.pp.set_unite_type(md, type="union")
 ```
 
-Each step updates the methylstore in place. The recommended order ensures that
-normalisation operates on filtered data, and that the united site set reflects
-normalised coverage.
+Each store-transforming preprocessing step writes a new stage under
+`<analysis_root>/.cache/<stage>/` (`raw/`, `filtered/`, `normalized/`) and
+updates `md.store` to point to the active stage, leaving `.cache/raw/`
+immutable. `ep.pp.set_unite_type()` writes a lightweight state marker in
+`md.uns["unite"]` without copying data.
 
 ## 4. Quality Control
 
@@ -67,10 +71,12 @@ normalised coverage.
 ep.tl.qc(md)
 ```
 
-This populates `md.obs` with per-sample QC metrics: global methylation level,
-mean coverage, coverage breadth at 1x/5x/10x, and low-coverage flags.
+This populates `md.obs` with per-sample QC metrics (`global_methylation`,
+`mean_coverage`, `frac_ge_1x`, `frac_ge_5x`, `frac_ge_10x`,
+`low_coverage_flag`) and stores detailed tables in
+`md.uns["qc_global_methylation"]` and `md.uns["qc_coverage_uniformity"]`.
 
-For clinical-grade checks:
+Enable opt-in clinical checks as needed:
 
 ```python
 ep.tl.qc(
@@ -78,36 +84,41 @@ ep.tl.qc(
     run_sex_check=True,
     run_contamination=True,
     run_sample_correlation=True,
-    run_power_analysis=True,
 )
 ```
 
-Review the results:
+Review the summary columns:
 
 ```python
-print(md.obs[["sample_id", "global_meth", "mean_coverage", "sex_inferred"]])
+print(
+    md.obs.select(
+        ["sample_id", "global_methylation", "mean_coverage", "inferred_sex", "contamination_score"]
+    )
+)
 ```
+
+For power/sample-size planning, use the standalone `ep.power_calc()` helper
+(see [Quality Control](../analysis/qc.md#power-calculator)).
 
 ## 5. DMC Calling
 
-Run per-CpG differential methylation calling using the `lr` test:
+Run per-CpG differential methylation calling using the default `lr` test
+(pass `resumable=True` to record checkpoints in `.epykit_manifest.json` so
+`md.completed_stages` tracks completed stages):
 
 ```python
-ep.tl.dmc(
-    md,
-    test="lr",
-)
+ep.tl.dmc(md, test="lr", resumable=True)
 ```
 
 ```python
 dmc = md.dmc  # shorthand for md.varm["dmc_lr"]
 sig = dmc.filter(dmc["qvalue"] < 0.05)
-print(f"Tested {len(dmc)} CpGs, {len(sig)} significant at q < 0.05")
+print(f"Tested {len(dmc):,} CpGs, {len(sig):,} significant at q < 0.05")
 ```
 
-## 6. DMR Calling with regional_gls (Default) or chain_merge
+## 6. DMR Calling with `regional_gls` (Default) or `chain_merge`
 
-Call differentially methylated regions directly from the count store using the
+Call differentially methylated regions directly from `md.store` using the
 default `regional_gls` backend (`min_cpgs=3, n_perm=20`):
 
 ```python
@@ -116,17 +127,18 @@ ep.tl.dmr(md)
 
 ```python
 dmrs = md.uns["dmr"]
-print(f"Found {len(dmrs)} DMRs")
+candidates = md.uns["dmr_candidates"]
+print(f"Found {len(dmrs):,} DMRs ({len(candidates):,} pre-filter candidates)")
 print(dmrs.head())
 ```
 
-Alternatively, to aggregate precomputed DMCs using DSS-style chain-merging, pass
-`method="chain_merge"` with `preset="default"`, `"strict"`, or `"permissive"`.
-See [DMR Calling](../analysis/dmr.md) for tuning guidance.
+Alternatively, to aggregate precomputed DMCs using DSS-style chain-merging,
+pass `method="chain_merge"` with `preset="default"`, `"strict"`, or
+`"permissive"`. See [DMR Calling](../analysis/dmr.md) for tuning guidance.
 
 ## 7. Annotation
 
-Add gene-feature and CpG island context to the DMC and DMR results:
+Add gene-feature and CpG-island context to both the DMC and DMR results:
 
 ```python
 ep.tl.annotate(
@@ -136,14 +148,16 @@ ep.tl.annotate(
 )
 ```
 
-This adds `gene_feature` (promoter, exon, intron, intergenic) and
-`cpg_context` (island, shore, shelf, open_sea) columns to both the DMC
-DataFrame and the DMR DataFrame.
+This adds `gene_id`, `gene_name`, `feature_type` (all 8 HOMER categories:
+`promoter`, `5UTR`, `3UTR`, `TTS`, `exon`, `intron`, `noncoding`,
+`intergenic`), `distance_to_tss`, multi-annotation columns, and `cpg_context`
+(`island`, `shore`, `shelf`, `open_sea`) to both `md.varm["dmc_lr_annotated"]`
+and `md.uns["dmr"]`.
 
 ```python
 # Check annotation distribution
 annotated_dmc = md.varm["dmc_lr_annotated"]
-print(annotated_dmc["gene_feature"].value_counts())
+print(annotated_dmc["feature_type"].value_counts())
 ```
 
 ## 8. Visualization
@@ -160,8 +174,8 @@ ep.pl.manhattan(md)
 # PCA of sample-level methylation
 ep.pl.pca(md)
 
-# DMR boxplot for the top DMR
-ep.pl.dmr_boxplot(md, dmr_index=0)
+# DMR boxplots for the top 6 DMRs
+ep.pl.dmr_boxplot(md, top_n=6)
 
 # QC dashboard
 ep.pl.qc_dashboard(md)
@@ -170,9 +184,10 @@ plt.show()
 ```
 
 Additional plots available: `ma_plot`, `umap`, `karyogram`, `tss_metaplot`,
-`gene_body_metaplot`, `dmr_violin`, `dmr_heatmap`, `genomic_context_bar`,
-`cpg_island_pie`, `sample_correlation`, `coverage_histogram`, and
-`figure_grid` for multi-panel layouts. See [Plotting](../plotting/index.md).
+`gene_body_metaplot`, `dmr_violin`, `dmr_heatmap`, `dmr_overlap`,
+`genomic_context_bar`, `cpg_island_pie`, `sample_correlation`,
+`coverage_histogram`, `mbias_plot`, `methylation_heatmap`, and `figure_grid`
+for multi-panel layouts. See [Plotting](../plotting/index.md).
 
 ## 9. Export
 
@@ -182,28 +197,27 @@ Additional plots available: `ma_plot`, `umap`, `karyogram`, `tss_metaplot`,
 md.report("results/report.html")
 ```
 
-Generates a self-contained interactive HTML report with summary statistics,
-plots, and downloadable tables.
+Generates a self-contained interactive MultiQC-style HTML report with summary
+statistics, QC checks, plots, methods text, and downloadable tables.
 
-### AnnData
+### Tabular Exports (TSV / CSV)
 
 ```python
-adata = ep.to_anndata(md, layer="beta")
-adata.write_h5ad("results/methylation.h5ad")
+md.export_tables("results/tables")              # significant DMC + DMR + QC (.tsv)
+md.export_tables("results/tables", full=True)   # also include full DMC table
 ```
 
-### BigWig
+### Genome Browser Tracks (BED, BedGraph, BigWig)
 
 ```python
-ep.export.to_bigwig(md, output_dir="results/bigwig/")
-```
+# BED tracks of significant DMCs and DMRs
+md.dmcs_to_bed("results/dmcs.bed", alpha=0.05)
+md.dmrs_to_bed("results/dmrs.bed")
 
-Writes one BigWig file per sample for genome browser visualisation.
-
-### MultiQC
-
-```python
-ep.report_multiqc(md, output_dir="results/multiqc/")
+# Per-sample BigWig tracks (requires `pip install 'epykit[export]'`;
+# on Windows use ep.export.to_bedgraph instead)
+for sample in md.obs["sample_id"].to_list():
+    ep.export.to_bigwig(md, sample=sample, output=f"results/bigwig/{sample}.bw")
 ```
 
 ## 10. Save, Load, and Continue
@@ -214,8 +228,8 @@ Save the full analysis state:
 md.save("results/my_analysis")
 ```
 
-This writes `obs.parquet`, per-varm parquet files, `uns` data, and a
-`methyldata.json` metadata file.
+This writes `obs.parquet`, per-`varm` Parquet files (or hardlinked `DMCStore`
+partitions), serialized `uns` tables, and `methyldata.json`.
 
 Load it back in a new session:
 
@@ -224,15 +238,15 @@ md = ep.load("results/my_analysis")
 
 # Everything is restored -- continue from where you left off
 print(md.state)
-print(md.completed_stages)
-print(f"DMC results: {len(md.dmc)} sites")
-print(f"DMR results: {len(md.uns['dmr'])} regions")
+print(md.completed_stages)  # populated when stages ran with resumable=True
+print(f"DMC results: {len(md.dmc):,} sites")
+print(f"DMR results: {len(md.uns['dmr']):,} regions")
 ```
 
-You can re-run any downstream step (e.g., with different DMR parameters) without
+You can re-run any downstream step (e.g. with different DMR parameters) without
 repeating preprocessing:
 
 ```python
-# Try stricter DMR calling on the same DMC results
+# Try stricter chain-merge DMR calling on the same DMC results
 ep.tl.dmr(md, method="chain_merge", preset="strict")
 ```

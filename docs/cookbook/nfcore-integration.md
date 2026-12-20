@@ -1,164 +1,164 @@
 # nf-core/methylseq Integration
 
-This guide covers using epykit to analyse output from the
-[nf-core/methylseq](https://nf-co.re/methylseq) pipeline. The workflow has four
-steps: parse QC metrics, ingest Bismark output, run the standard epykit
-analysis, and optionally export results back to MultiQC format.
+This guide covers analysing output from the
+[nf-core/methylseq](https://nf-co.re/methylseq) pipeline with epykit: ingesting
+Bismark deduplicated coverage files, running QC, DMC/DMR calling, and
+annotation, and exporting reports and tables.
 
-## 1. Parse QC Metrics
+## 1. Expected Directory Layout
 
-`ep.read_nfcore_methylseq_qc()` extracts per-sample QC metrics from the
-pipeline's Bismark alignment reports, M-bias reports, and Qualimap output.
+`ep.read_nfcore_methylseq()` expects an nf-core/methylseq run directory
+containing a samplesheet CSV (default `samplesheet.csv`) and deduplicated
+Bismark `.cov` / `.cov.gz` files under `results/bismark/deduplicated/`:
+
+```
+<run_dir>/
+├── samplesheet.csv                    # at least columns: sample_id, group (+ optional covariates)
+└── results/
+    └── bismark/
+        └── deduplicated/
+            ├── tumor_1.deduplicated.bismark.cov.gz
+            ├── tumor_2.deduplicated.bismark.cov.gz
+            ├── normal_1.deduplicated.bismark.cov.gz
+            └── ...
+```
+
+The samplesheet must contain at least `sample_id` and `group` columns. Any
+additional columns (`age`, `sex`, `batch`, etc.) are carried onto `md.obs` for
+covariate-adjusted analysis. Sample IDs are matched automatically against
+standard Bismark filename suffixes (`.deduplicated.bismark.cov.gz`,
+`.bismark.cov.gz`, `.deduplicated.cov.gz`, `.cov.gz`, and uncompressed `.cov`
+equivalents).
+
+## 2. Ingest Bismark Output
 
 ```python
 import epykit as ep
 
-qc = ep.read_nfcore_methylseq_qc(
-    run_dir="/data/nfcore_methylseq/results",
-)
-
-print(qc[["sample_name", "alignment_rate", "bisulfite_conversion_rate",
-           "cpg_coverage_mean"]])
-```
-
-Review these metrics before proceeding. Samples with low alignment rates,
-poor bisulfite conversion, or unusually low coverage may need to be excluded.
-
-The `samplesheet` parameter accepts the nf-core samplesheet CSV. When provided,
-it is used to map pipeline sample names to your group labels:
-
-```python
-qc = ep.read_nfcore_methylseq_qc(
-    samplesheet="nfcore_samplesheet.csv",
-    run_dir="/data/nfcore_methylseq/results",
-)
-```
-
-## 2. Ingest Bismark Output
-
-`ep.read_nfcore_methylseq()` scans the pipeline output directory, locates the
-Bismark coverage files, and writes them into a partitioned Parquet methylstore.
-
-```python
 md = ep.read_nfcore_methylseq(
-    run_dir="/data/nfcore_methylseq/results",
+    run_dir="/data/nfcore_methylseq",
     treatment_group="tumor",
     control_group="normal",
-    treatment_samples=["tumor_1", "tumor_2", "tumor_3"],
-    control_samples=["normal_1", "normal_2", "normal_3"],
     assembly="hg38",
     store_dir="methylstore",
+    samplesheet_name="samplesheet.csv",
+    canonical_only=True,
 )
 ```
 
-The function expects the standard nf-core/methylseq output layout:
+Exact signature:
 
-```
-results/
-├── bismark/
-│   └── methylation_extraction/
-│       ├── tumor_1.bismark.cov.gz
-│       ├── tumor_2.bismark.cov.gz
-│       └── ...
-├── multiqc/
-└── pipeline_info/
+```python
+ep.read_nfcore_methylseq(
+    run_dir: str,
+    treatment_group: str,
+    control_group: str,
+    assembly: str = "unknown",
+    store_dir: str = "methyl_store",
+    context: str = "CpG",
+    samplesheet_name: str = "samplesheet.csv",
+    reference_fasta: str | None = None,
+    coordinate_base: str = "auto",
+    canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
+) -> MethylData
 ```
 
 The returned `MethylData` object is identical to what `ep.read_bismark()`
-produces and can be used with the full epykit pipeline.
+produces (raw partitions are cached under `<store_dir>/.cache/raw/`) and works
+with the entire epykit pipeline. Pass `reference_fasta="hg38.fa"` for exact
+strand-aware CpG dyad merging when using two-strand Bismark output.
 
 ## 3. Standard Analysis Pipeline
-
-From this point, the workflow is the same as any other epykit analysis:
 
 ```python
 # Preprocessing
 ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9)
-ep.pp.normalize_coverage(md)
-ep.pp.set_unite_type(md)
+ep.pp.set_unite_type(md, type="union")
 
-# QC (epykit's own QC, complementing nf-core's upstream QC)
-ep.tl.qc(md)
+# Per-sample QC (global methylation, coverage breadth, optional clinical checks)
+ep.tl.qc(
+    md,
+    run_sex_check=True,
+    run_contamination=True,
+    run_sample_correlation=True,
+)
+print(md.obs.select(["sample_id", "group", "global_methylation", "mean_coverage", "inferred_sex"]))
 
-# DMC calling
-ep.tl.dmc(md, test="lr")
+# DMR calling: default regional_gls operates directly on md.store
+ep.tl.dmr(md, canonical_only=True)
 
-# DMR calling
-ep.tl.dmr(md, method="chain_merge", preset="default")
+# Optional: per-CpG DMC calling (also needed if you use method="chain_merge")
+ep.tl.dmc(md, test="lr", canonical_only=True)
 
-# Annotation
-ep.tl.annotate(md, gtf="gencode.v44.annotation.gtf.gz",
-               cpg_islands="cpg_islands_hg38.bed")
+# Annotation (gene features + CpG islands on both DMCs and DMRs)
+ep.tl.annotate(
+    md,
+    gtf="gencode.v44.annotation.gtf.gz",
+    cpg_islands="cpg_islands_hg38.bed",
+)
 
 # Visualisation
 ep.pl.volcano(md)
 ep.pl.manhattan(md)
 ep.pl.pca(md)
+ep.pl.dmr_boxplot(md, top_n=6)
 ```
 
 See the [End-to-end Pipeline Walkthrough](end-to-end.md) for a detailed
 explanation of each step.
 
-## 4. Export to MultiQC
-
-`ep.report_multiqc()` writes epykit's QC metrics and analysis summaries in
-MultiQC-compatible format. This lets you combine epykit results with the
-upstream nf-core QC in a single MultiQC report.
+## 4. Export Results and Save State
 
 ```python
-ep.report_multiqc(md, output_dir="results/multiqc_epykit/")
-```
+# Self-contained interactive HTML dashboard
+md.report("results/report.html")
 
-This creates files that MultiQC can discover automatically:
+# Tabular summaries (DMC significant, DMR, QC)
+md.export_tables("results/tables")
 
-```
-results/multiqc_epykit/
-├── epykit_general_stats_mqc.tsv
-├── epykit_coverage_mqc.tsv
-├── epykit_dmc_summary_mqc.tsv
-└── epykit_dmr_summary_mqc.tsv
-```
+# Genome browser tracks
+md.dmcs_to_bed("results/dmcs.bed", alpha=0.05)
+md.dmrs_to_bed("results/dmrs.bed")
 
-To generate a combined report, run MultiQC over both the nf-core output and the
-epykit output:
-
-```bash
-multiqc /data/nfcore_methylseq/results results/multiqc_epykit/ \
-    -o results/combined_multiqc/
+# Persist MethylData state for later sessions
+md.save("results/analysis")
 ```
 
 ## Complete Example
 
-Putting it all together:
-
 ```python
 import epykit as ep
 
-# 1. Check upstream QC
-qc = ep.read_nfcore_methylseq_qc(run_dir="/data/nfcore_methylseq/results")
-print(qc[["sample_name", "alignment_rate", "bisulfite_conversion_rate"]])
-
-# 2. Ingest
+# 1. Ingest from nf-core/methylseq run directory
 md = ep.read_nfcore_methylseq(
-    run_dir="/data/nfcore_methylseq/results",
+    run_dir="/data/nfcore_methylseq",
     treatment_group="tumor",
     control_group="normal",
-    treatment_samples=["tumor_1", "tumor_2", "tumor_3"],
-    control_samples=["normal_1", "normal_2", "normal_3"],
     assembly="hg38",
+    store_dir="methylstore",
+    canonical_only=True,
 )
 
-# 3. Analyse
-ep.pp.filter_coverage(md)
-ep.pp.normalize_coverage(md)
+# 2. Preprocess & QC
+ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9)
 ep.pp.set_unite_type(md)
-ep.tl.qc(md)
-ep.tl.dmc(md)
-ep.tl.dmr(md)
-ep.tl.annotate(md, gtf="gencode.v44.annotation.gtf.gz")
+ep.tl.qc(md, run_sex_check=True, run_sample_correlation=True)
 
-# 4. Export
+# 3. Call DMRs (regional_gls default) and DMCs
+ep.tl.dmr(md, canonical_only=True)
+ep.tl.dmc(md, test="lr", canonical_only=True)
+
+# 4. Annotate
+ep.tl.annotate(
+    md,
+    gtf="gencode.v44.annotation.gtf.gz",
+    cpg_islands="cpg_islands_hg38.bed",
+)
+
+# 5. Export and save
 md.report("results/report.html")
-ep.report_multiqc(md, output_dir="results/multiqc_epykit/")
+md.export_tables("results/tables")
 md.save("results/analysis")
 ```

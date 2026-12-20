@@ -1,59 +1,154 @@
 # Clustering and Embedding Plots
 
 Three functions for exploring sample-level relationships using dimensionality
-reduction and correlation analysis. These are useful for identifying batch
-effects, outliers, and verifying that samples cluster by biological group.
+reduction and pairwise correlation analysis. These help identify batch effects,
+sample swaps, and outliers, and verify that biological replicates cluster
+together.
 
 ```python
 import epykit as ep
 
-md = ep.read("methylation_data/")
+md = ep.load("methyl_store/results/analysis")
 ```
+
+---
 
 ## PCA
 
-`ep.pl.pca()` performs principal component analysis on the beta-value matrix
-and displays the first two components as a scatter plot. Samples are colored
-by their group label.
+`ep.pl.pca()` performs 2-component principal component analysis (`scikit-learn`)
+on a single-pass, hash-subsampled sample-by-CpG beta matrix (`n_sites` common
+CpGs with no NaN across samples) and plots PC1 vs PC2 with explained variance
+percentages on the axes. Samples are colored automatically by `md.obs["group"]`
+(falling back to `"treatment"` or `"condition"`). The computed result is cached
+in `md.uns["_report_cache"]`.
 
 ```python
-ep.pl.pca(md, save="pca.png")
+ep.pl.pca(
+    md,
+    *,
+    n_sites: int = 10000,
+    ax=None,
+    figsize=(6, 5),
+    save: str | None = None,
+) -> tuple[Figure, Axes]
 ```
 
 ### Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `md` | `MethylData` | *required* | Methylation data object |
-| `ax` | `Axes` | `None` | Axes to draw on |
-| `figsize` | `tuple` | `(8, 6)` | Figure size |
-| `save` | `str` | `None` | Filename to save the figure |
+| `md` | `MethylData` | *required* | Methylation data object with at least 2 samples in `md.store` |
+| `n_sites` *(kw-only)* | `int` | `10000` | Maximum number of common CpG sites to sample for PCA |
+| `ax` *(kw-only)* | `Axes \| None` | `None` | Existing axes to draw on; creates a new figure if `None` |
+| `figsize` *(kw-only)* | `tuple[float, float]` | `(6, 5)` | Figure size in inches when `ax` is `None` |
+| `save` *(kw-only)* | `str \| None` | `None` | Filename stem (writes `figures/<save>.png` at 150 dpi and closes the figure) |
+
+### Returns
+
+`(fig, ax)` — `tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]`.
 
 ### Example
 
 ```python
-# PCA colored by the default group column
-ep.pl.pca(md, save="pca_groups.png")
+# Default 10,000 subsampled CpGs -> figures/pca.png
+fig, ax = ep.pl.pca(md, save="pca")
+
+# Larger site basis -> figures/pca_50k.png
+fig, ax = ep.pl.pca(md, n_sites=50_000, figsize=(7, 6), save="pca_50k")
 ```
 
 ---
 
 ## UMAP
 
-`ep.pl.umap()` computes a UMAP embedding of the beta-value matrix and displays
-the result as a 2D scatter plot. This is helpful when PCA does not separate
-groups clearly, as UMAP can capture nonlinear structure.
+`ep.pl.umap()` computes a UMAP embedding of the subsampled per-sample beta
+matrix and renders a 2D scatter plot. This can reveal nonlinear structure when
+PCA does not cleanly separate sample groups.
 
-**Requirement:** UMAP support requires the optional visualization dependencies:
+!!! info "External dependency required"
+    `ep.pl.umap()` lazy-imports `umap-learn`, which is not bundled with
+    `epykit`. Install it directly before calling `ep.pl.umap()`:
 
-```bash
-pip install 'epykit[viz]'
-```
-
-This installs `umap-learn` and its dependencies.
+    ```bash
+    pip install umap-learn
+    ```
 
 ```python
-ep.pl.umap(md, save="umap.png")
+ep.pl.umap(
+    md,
+    *,
+    n_sites: int = 10_000,
+    n_neighbors: int = 15,
+    min_dist: float = 0.1,
+    n_components: int = 2,
+    metric: str = "euclidean",
+    color: str | None = None,
+    seed: int = 42,
+    ax=None,
+    figsize=(6, 5),
+    save: str | None = None,
+) -> tuple[Figure, Axes]
+```
+
+### Parameters
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `md` | `MethylData` | *required* | Methylation data object with at least 2 samples in `md.store` |
+| `n_sites` *(kw-only)* | `int` | `10_000` | Maximum number of common CpG sites to sample |
+| `n_neighbors` *(kw-only)* | `int` | `15` | UMAP neighborhood size (clamped internally to `min(n_neighbors, max(n_samples - 1, 2))`) |
+| `min_dist` *(kw-only)* | `float` | `0.1` | Minimum distance between embedded points (`umap.UMAP`) |
+| `n_components` *(kw-only)* | `int` | `2` | Embedding dimensionality passed to `umap.UMAP` (scatter plots components 0 and 1) |
+| `metric` *(kw-only)* | `str` | `"euclidean"` | Distance metric passed to `umap.UMAP` |
+| `color` *(kw-only)* | `str \| None` | `None` | `md.obs` column used to color points; defaults to `"group"` if present, else `"treatment"` |
+| `seed` *(kw-only)* | `int` | `42` | Random seed (`random_state`) for reproducible embeddings |
+| `ax` *(kw-only)* | `Axes \| None` | `None` | Existing axes to draw on; creates a new figure if `None` |
+| `figsize` *(kw-only)* | `tuple[float, float]` | `(6, 5)` | Figure size in inches when `ax` is `None` |
+| `save` *(kw-only)* | `str \| None` | `None` | Filename stem (writes `figures/<save>.png` at 150 dpi and closes the figure) |
+
+### Returns
+
+`(fig, ax)` — `tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]`.
+
+### Example
+
+```python
+fig, ax = ep.pl.umap(
+    md,
+    n_sites=20_000,
+    n_neighbors=10,
+    min_dist=0.2,
+    color="batch",
+    seed=42,
+    save="umap_batch",
+)
+```
+
+---
+
+## Sample Correlation
+
+`ep.pl.sample_correlation()` renders the all-vs-all sample correlation matrix as
+a heatmap (`RdBu_r`, scale `-1.0` to `1.0`). When `cluster=True` (default) and
+there are at least 3 samples, rows and columns are reordered by average-linkage
+hierarchical clustering on correlation distance (`1 - r`).
+
+**Caching behavior:** If `md.uns["qc_sample_correlation"]` already exists (for
+example from `ep.tl.qc(md, run_sample_correlation=True)`), `sample_correlation()`
+plots the cached table directly. Otherwise, it **computes the correlation matrix
+inline** using the requested `method` and caches it in
+`md.uns["qc_sample_correlation"]`.
+
+```python
+ep.pl.sample_correlation(
+    md,
+    *,
+    method: str = "spearman",
+    cluster: bool = True,
+    ax=None,
+    figsize=(7, 6),
+    save: str | None = None,
+) -> tuple[Figure, Axes]
 ```
 
 ### Parameters
@@ -61,62 +156,35 @@ ep.pl.umap(md, save="umap.png")
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `md` | `MethylData` | *required* | Methylation data object |
-| `ax` | `Axes` | `None` | Axes to draw on |
-| `figsize` | `tuple` | `(8, 6)` | Figure size |
-| `save` | `str` | `None` | Filename to save the figure |
+| `method` *(kw-only)* | `str` | `"spearman"` | Correlation method used when computing inline (`"spearman"` or `"pearson"`); also labels the colorbar |
+| `cluster` *(kw-only)* | `bool` | `True` | Reorder samples by average-linkage hierarchical clustering (applied when `n_samples >= 3`) |
+| `ax` *(kw-only)* | `Axes \| None` | `None` | Existing axes to draw on; creates a new figure if `None` |
+| `figsize` *(kw-only)* | `tuple[float, float]` | `(7, 6)` | Figure size in inches when `ax` is `None` |
+| `save` *(kw-only)* | `str \| None` | `None` | Filename stem (writes `figures/<save>.png` at 150 dpi and closes the figure) |
 
-### Example
+### Returns
 
-```python
-ep.pl.umap(md, figsize=(10, 8), save="umap_large.png")
-```
-
----
-
-## Sample Correlation
-
-`ep.pl.sample_correlation()` draws a clustered heatmap of pairwise Pearson
-correlation coefficients between samples, computed from the beta-value matrix.
-Hierarchical clustering is applied to both rows and columns to group similar
-samples together.
-
-**Prerequisite:** The correlation matrix must be pre-computed by running `tl.qc()`
-with `run_sample_correlation=True`:
-
-```python
-ep.tl.qc(md, run_sample_correlation=True)
-ep.pl.sample_correlation(md, save="sample_corr.png")
-```
-
-### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `md` | `MethylData` | *required* | Data with correlation matrix from `tl.qc()` |
-| `ax` | `Axes` | `None` | Axes to draw on |
-| `figsize` | `tuple` | `(10, 10)` | Figure size |
-| `save` | `str` | `None` | Filename to save the figure |
+`(fig, ax)` — `tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]`.
 
 ### Example: complete clustering workflow
 
 ```python
 import epykit as ep
 
-md = ep.read("methylation_data/")
+md = ep.load("methyl_store/results/analysis")
 
-# Compute QC metrics including sample correlation
-ep.tl.qc(md, run_sample_correlation=True)
+# Optionally pre-compute via tl.qc (or let sample_correlation compute inline)
+ep.tl.qc(md, run_sample_correlation=True, correlation_method="spearman")
 
-# Generate all three clustering/embedding plots
-ep.pl.pca(md, save="pca.png")
-ep.pl.umap(md, save="umap.png")
-ep.pl.sample_correlation(md, save="correlation_heatmap.png")
+fig, ax = ep.pl.pca(md, save="pca")
+fig, ax = ep.pl.umap(md, save="umap")
+fig, ax = ep.pl.sample_correlation(md, method="spearman", cluster=True, save="sample_corr")
 ```
 
 ### Interpreting the heatmap
 
-- Diagonal values are always 1.0 (self-correlation).
-- Off-diagonal blocks of high correlation suggest sample grouping consistent
-  with biological or batch variables.
-- Isolated samples with uniformly low correlation may indicate outliers or
-  technical failures.
+- Diagonal values are `1.0` (self-correlation).
+- Off-diagonal blocks of high correlation confirm consistent replicate grouping
+  or reveal batch structure.
+- Isolated samples with uniformly low off-diagonal correlation may indicate
+  technical outliers, low coverage, or sample swaps.

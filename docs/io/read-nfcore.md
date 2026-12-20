@@ -1,150 +1,118 @@
-# nf-core/methylseq
+# read_nfcore_methylseq
 
-epykit provides two functions for working with nf-core/methylseq pipeline outputs:
+`ep.read_nfcore_methylseq()` ingests Bismark coverage files directly from an
+`nf-core/methylseq` run directory, matching each sample in the run's samplesheet against
+its deduplicated `.cov[.gz]` file and writing the partitioned Parquet methylstore.
 
-- `ep.read_nfcore_methylseq()` -- Read methylation calls directly from a pipeline run
-  directory.
-- `ep.read_nfcore_methylseq_qc()` -- Extract QC metrics from the pipeline's Bismark
-  and Qualimap reports.
+## Function Signature
 
-## read_nfcore_methylseq
+```python
+ep.read_nfcore_methylseq(
+    run_dir: str,
+    treatment_group: str,
+    control_group: str,
+    assembly: str = "unknown",
+    store_dir: str = "methyl_store",
+    context: str = "CpG",
+    samplesheet_name: str = "samplesheet.csv",
+    reference_fasta: str | None = None,
+    coordinate_base: str = "auto",
+    canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
+) -> MethylData
+```
 
-### Overview
+## Expected Directory Layout
 
-`ep.read_nfcore_methylseq()` scans an nf-core/methylseq output directory, discovers
-coverage files for each sample, and writes them into a partitioned Parquet methylstore.
-This eliminates the need to manually build a samplesheet -- sample names and file paths
-are inferred from the pipeline directory structure.
+`read_nfcore_methylseq()` expects two locations inside `run_dir`:
 
-### Parameters
+```
+<run_dir>/
+├── samplesheet.csv                        # or custom samplesheet_name
+└── results/
+    └── bismark/
+        └── deduplicated/
+            ├── tumor_1.deduplicated.bismark.cov.gz
+            ├── tumor_2.deduplicated.bismark.cov.gz
+            ├── normal_1.deduplicated.bismark.cov.gz
+            └── normal_2.deduplicated.bismark.cov.gz
+```
+
+- **Coverage directory**: `<run_dir>/results/bismark/deduplicated/` containing `*.cov.gz`
+  or `*.cov` files.
+- **Samplesheet**: `<run_dir>/<samplesheet_name>` (default `samplesheet.csv`) with at
+  least `sample_id` and `group` columns. Any additional columns are preserved in `md.obs`.
+  A `path` column is **not** required because coverage files are discovered automatically
+  by matching `sample_id` against candidate prefixes of each `.cov[.gz]` filename (stripping
+  standard suffixes such as `.deduplicated.bismark.cov.gz`, `.bismark.cov.gz`,
+  `.deduplicated.cov.gz`, `.cov.gz`, `.cov`, or the prefix before the first `.`).
+
+## Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `run_dir` | `str` | required | Path to the nf-core/methylseq output directory |
-| `treatment_group` | `str` | required | Group label for treatment samples |
-| `control_group` | `str` | required | Group label for control samples |
-| `treatment_samples` | `list[str]` | required | Sample names to assign to the treatment group |
-| `control_samples` | `list[str]` | required | Sample names to assign to the control group |
-| `assembly` | `str` | required | Genome assembly name (e.g. `"hg38"`) |
-| `store_dir` | `str` | `"methylstore"` | Directory for the partitioned Parquet store |
-| `context` | `str` | `"CpG"` | Cytosine context to retain |
+| `run_dir` | `str` | required | Path to the nf-core/methylseq run directory containing `results/bismark/deduplicated/` and the samplesheet. |
+| `treatment_group` | `str` | required | Group label for treatment samples (`obs.treatment = 1`). |
+| `control_group` | `str` | required | Group label for control samples (`obs.treatment = 0`). |
+| `assembly` | `str` | `"unknown"` | Genome assembly name stored on `md.assembly` (e.g. `"hg38"`, `"mm10"`). |
+| `store_dir` | `str` | `"methyl_store"` | Root analysis directory (`md.analysis_root`). Raw partitions land in `<store_dir>/.cache/raw/`. |
+| `context` | `str` | `"CpG"` | Cytosine context label written into the `context` column and `md.context` (not a row filter). |
+| `samplesheet_name` | `str` | `"samplesheet.csv"` | Filename of the samplesheet inside `run_dir`. |
+| `reference_fasta` | `str \| None` | `None` | Indexed reference FASTA for strand inference and exact CpG dyad merging. |
+| `coordinate_base` | `str` | `"auto"` | Input coordinate convention (`"auto"`, `"one_based"`, or `"zero_based"`). `"auto"` detects 1-based Bismark `.cov` and shifts `pos` by `-1`. |
+| `canonical_only` | `bool` | `False` | Keep only the fixed human-style chromosome set at conversion time; see [read_bismark](read-bismark.md#canonical-chromosomes-only). |
+| `merge_strands` | `bool` | `True` | Merge symmetric CpG dyads (`+`/`-`) into a single site. |
+| `n_jobs` | `int \| None` | `None` | Concurrent sample conversion workers via `ThreadPoolExecutor`. `None` uses `min(max(1, cpu_count // 3), 8, n_uncached)`. |
 
-### Usage
+## Usage
+
+### 1. Ensure the samplesheet has `sample_id` and `group`
+
+```csv
+sample_id,group,sex
+tumor_1,tumor,F
+tumor_2,tumor,M
+normal_1,normal,F
+normal_2,normal,M
+```
+
+### 2. Ingest the run
 
 ```python
 import epykit as ep
 
 md = ep.read_nfcore_methylseq(
-    run_dir="/data/nfcore_methylseq/results",
+    run_dir="/data/nfcore_methylseq",
     treatment_group="tumor",
     control_group="normal",
-    treatment_samples=["tumor_1", "tumor_2", "tumor_3"],
-    control_samples=["normal_1", "normal_2", "normal_3"],
     assembly="hg38",
-    store_dir="results/methylstore",
+    store_dir="results/methyl_store",
+    samplesheet_name="samplesheet.csv",
+    reference_fasta="/references/hg38.fa",
 )
 ```
 
-The function automatically locates the Bismark coverage files within the standard
-nf-core/methylseq directory layout:
+### 3. Run QC and preprocessing
 
-```
-results/
-├── bismark/
-│   ├── alignments/
-│   ├── deduplicated/
-│   └── methylation_extraction/
-│       ├── tumor_1.bismark.cov.gz
-│       ├── tumor_2.bismark.cov.gz
-│       └── ...
-├── multiqc/
-└── pipeline_info/
-```
-
-### Output
-
-A `MethylData` object backed by a partitioned Parquet store, identical to the output of
-`ep.read_bismark()`. See [read_bismark](read-bismark.md) for details on the store layout.
-
----
-
-## read_nfcore_methylseq_qc
-
-### Overview
-
-`ep.read_nfcore_methylseq_qc()` parses QC outputs from an nf-core/methylseq run and
-returns a summary DataFrame. It extracts metrics from Bismark alignment reports, Bismark
-M-bias reports, and Qualimap results.
-
-### Parameters
-
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `run_dir` | `str` | required | Path to the nf-core/methylseq output directory |
-
-### Usage
+Once loaded, compute per-sample QC metrics (global methylation, coverage uniformity,
+optional bisulfite conversion / correlation / sex check) with `ep.tl.qc(md)` and proceed to
+preprocessing:
 
 ```python
-import epykit as ep
-
-qc = ep.read_nfcore_methylseq_qc(
-    run_dir="/data/nfcore_methylseq/results",
-)
-
-# qc is a DataFrame with one row per sample
-print(qc.columns.tolist())
-# ['sample_name', 'total_reads', 'aligned_reads', 'alignment_rate',
-#  'deduplicated_reads', 'duplication_rate', 'cpg_coverage_mean',
-#  'cpg_coverage_median', 'bisulfite_conversion_rate', ...]
-```
-
-### Returned Metrics
-
-The QC DataFrame includes (where available):
-
-| Metric | Source | Description |
-|--------|--------|-------------|
-| `total_reads` | Bismark | Total sequenced reads |
-| `aligned_reads` | Bismark | Uniquely aligned reads |
-| `alignment_rate` | Bismark | Fraction of reads aligned |
-| `deduplicated_reads` | Bismark | Reads after deduplication |
-| `duplication_rate` | Bismark | Fraction of duplicates removed |
-| `cpg_coverage_mean` | Qualimap | Mean coverage at CpG sites |
-| `cpg_coverage_median` | Qualimap | Median coverage at CpG sites |
-| `bisulfite_conversion_rate` | Bismark | Estimated conversion efficiency |
-
-### Combining Data and QC
-
-A typical workflow reads both data and QC in sequence:
-
-```python
-import epykit as ep
-
-# Read methylation data
-md = ep.read_nfcore_methylseq(
-    run_dir="/data/nfcore_methylseq/results",
-    treatment_group="tumor",
-    control_group="normal",
-    treatment_samples=["tumor_1", "tumor_2"],
-    control_samples=["normal_1", "normal_2"],
-    assembly="hg38",
-)
-
-# Read QC metrics
-qc = ep.read_nfcore_methylseq_qc(
-    run_dir="/data/nfcore_methylseq/results",
-)
-
-# Inspect QC before proceeding
-print(qc[["sample_name", "alignment_rate", "bisulfite_conversion_rate"]])
-
-# Continue with preprocessing
 ep.pp.filter_coverage(md, lo_count=10, hi_perc=99.9)
-ep.pp.normalize_coverage(md)
-ep.pp.set_unite_type(md)
+ep.pp.set_unite_type(md, type="union")
+ep.tl.qc(md, run_sample_correlation=True)
 ```
+
+## Output
+
+Returns a `MethylData` object backed by `<store_dir>/.cache/raw/` with the same 8-column
+Parquet schema as [`ep.read_bismark()`](read-bismark.md#what-it-produces), plus
+`md.uns["pipeline"] == "nf-core/methylseq"` and `md.uns["nfcore_run"]` recording the
+resolved run directory.
 
 ## Next Steps
 
-After reading, proceed to [Preprocessing](../preprocessing/index.md) for coverage
-filtering, normalization, and site unification.
+See [Preprocessing](../preprocessing/index.md) and the
+[nf-core Integration Cookbook](../cookbook/nfcore-integration.md) for a full walkthrough.

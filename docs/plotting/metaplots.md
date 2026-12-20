@@ -1,114 +1,149 @@
 # Metaplots
 
-Two functions for visualizing methylation patterns relative to gene structure.
-Both require a GTF annotation file (e.g., from GENCODE) to define gene
-coordinates.
+Two strand-aware metaplot functions for visualizing mean CpG methylation
+profiles relative to transcription start sites (TSS) and scaled gene bodies.
+Both stream directly from `md.store` and require a GTF/GFF3 annotation file
+(plain or `.gz`), using epykit's cached streaming GTF parser.
 
 ```python
 import epykit as ep
 
-md = ep.read("methylation_data/")
-gtf_path = "reference/gencode.v44.annotation.gtf"
+md = ep.load("methyl_store/results/analysis")
+gtf_path = "reference/gencode.v44.annotation.gtf.gz"
 ```
+
+---
 
 ## TSS Metaplot
 
-`ep.pl.tss_metaplot()` computes and displays the average methylation level in
-a window around transcription start sites (TSS). CpG sites are binned by their
-distance from the TSS, and the mean beta value is plotted for each bin. Separate
-lines are drawn for each group.
-
-This plot typically reveals a characteristic dip in methylation at active
-promoters.
+`ep.pl.tss_metaplot()` pools CpGs within `±window_bp` of every gene TSS in
+`gtf_path`, sign-flips minus-strand genes so 5'→3' always runs left→right, and
+averages beta values into `n_bins` equal-width bins. When `group_by` matches a
+column on `md.obs`, each sample is plotted as a faint line with a bold group
+mean overlaid; pass `group_by=None` to plot per-sample lines only. The computed
+bins are cached in `md.uns["_report_cache"]`.
 
 ```python
-ep.pl.tss_metaplot(md, gtf=gtf_path, save="tss_metaplot.png")
+ep.pl.tss_metaplot(
+    md,
+    gtf_path: str,
+    *,
+    window_bp: int = 2000,
+    n_bins: int = 100,
+    group_by: str | None = "group",
+    max_genes: int | None = None,
+    ax=None,
+    figsize=(7, 4),
+    save: str | None = None,
+) -> tuple[Figure, Axes]
 ```
 
 ### Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `md` | `MethylData` | *required* | Methylation data object |
-| `gtf` | `str` | *required* | Path to a GTF annotation file |
-| `window_bp` | `int` | `5000` | Distance (in base pairs) upstream and downstream of the TSS to include |
-| `n_bins` | `int` | `100` | Number of bins across the window |
-| `ax` | `Axes` | `None` | Axes to draw on |
-| `figsize` | `tuple` | `(10, 5)` | Figure size |
-| `save` | `str` | `None` | Filename to save the figure |
+| `md` | `MethylData` | *required* | Methylation data object with an on-disk `md.store` |
+| `gtf_path` | `str` | *required* | Path to a GTF or GFF3 file (`.gz` supported) |
+| `window_bp` *(kw-only)* | `int` | `2000` | Half-window width in base pairs (`±window_bp` around each TSS) |
+| `n_bins` *(kw-only)* | `int` | `100` | Number of bins across the `[-window_bp, +window_bp]` window |
+| `group_by` *(kw-only)* | `str \| None` | `"group"` | `md.obs` column for per-group mean lines; pass `None` for per-sample lines only |
+| `max_genes` *(kw-only)* | `int \| None` | `None` | Optional cap on the number of genes from the GTF (useful for fast smoke tests); `None` uses all genes |
+| `ax` *(kw-only)* | `Axes \| None` | `None` | Existing axes to draw on; creates a new figure if `None` |
+| `figsize` *(kw-only)* | `tuple[float, float]` | `(7, 4)` | Figure size in inches when `ax` is `None` |
+| `save` *(kw-only)* | `str \| None` | `None` | Filename stem (writes `figures/<save>.png` at 150 dpi and closes the figure) |
 
-### Example: adjusting the window
+### Returns
+
+`(fig, ax)` — `tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]`.
+
+### Examples
 
 ```python
-# Wider window to capture distal regulatory elements
-ep.pl.tss_metaplot(
+# Default ±2 kb window, 100 bins -> figures/tss_metaplot.png
+fig, ax = ep.pl.tss_metaplot(md, gtf_path, save="tss_metaplot")
+
+# Wider ±5 kb window with 200 bins -> figures/tss_wide.png
+fig, ax = ep.pl.tss_metaplot(
     md,
-    gtf=gtf_path,
-    window_bp=10000,
+    gtf_path=gtf_path,
+    window_bp=5000,
     n_bins=200,
-    save="tss_wide.png",
+    group_by="group",
+    save="tss_wide",
 )
-```
 
-### Example: narrower focus on promoter
-
-```python
-# Focus tightly on the proximal promoter
-ep.pl.tss_metaplot(
-    md,
-    gtf=gtf_path,
-    window_bp=2000,
-    n_bins=50,
-    save="tss_proximal.png",
-)
+# Per-sample lines without group aggregation
+fig, ax = ep.pl.tss_metaplot(md, gtf_path, group_by=None, save="tss_per_sample")
 ```
 
 ---
 
 ## Gene Body Metaplot
 
-`ep.pl.gene_body_metaplot()` shows the methylation profile across scaled gene
-bodies. Each gene is divided into three regions -- upstream flank / TSS, gene
-body, and downstream flank / TES -- and the methylation level is averaged
-within bins across these regions. Separate lines are drawn for each group.
+`ep.pl.gene_body_metaplot()` computes strand-oriented mean beta across three
+zones for every gene of length at least `min_gene_bp`:
 
-This plot is useful for observing the well-known pattern where gene body
-methylation correlates with transcriptional activity.
+1. **Upstream flank:** `-flank_bp` to `TSS` (`n_bins_flank` bins)
+2. **Scaled gene body:** `TSS` to `TES`, length-normalized into `n_bins_body` bins
+3. **Downstream flank:** `TES` to `+flank_bp` (`n_bins_flank` bins)
+
+Dashed vertical markers indicate the TSS and TES boundaries.
 
 ```python
-ep.pl.gene_body_metaplot(md, gtf=gtf_path, save="gene_body.png")
+ep.pl.gene_body_metaplot(
+    md,
+    gtf_path: str,
+    *,
+    flank_bp: int = 2000,
+    n_bins_flank: int = 30,
+    n_bins_body: int = 40,
+    min_gene_bp: int = 500,
+    group_by: str | None = "group",
+    max_genes: int | None = None,
+    ax=None,
+    figsize=(8, 4),
+    save: str | None = None,
+) -> tuple[Figure, Axes]
 ```
 
 ### Parameters
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `md` | `MethylData` | *required* | Methylation data object |
-| `gtf` | `str` | *required* | Path to a GTF annotation file |
-| `ax` | `Axes` | `None` | Axes to draw on |
-| `figsize` | `tuple` | `(10, 5)` | Figure size |
-| `save` | `str` | `None` | Filename to save the figure |
+| `md` | `MethylData` | *required* | Methylation data object with an on-disk `md.store` |
+| `gtf_path` | `str` | *required* | Path to a GTF or GFF3 file (`.gz` supported) |
+| `flank_bp` *(kw-only)* | `int` | `2000` | Upstream (before TSS) and downstream (after TES) flank length in base pairs |
+| `n_bins_flank` *(kw-only)* | `int` | `30` | Number of bins in each flank (upstream and downstream) |
+| `n_bins_body` *(kw-only)* | `int` | `40` | Number of length-normalized bins across the gene body (`TSS` → `TES`) |
+| `min_gene_bp` *(kw-only)* | `int` | `500` | Minimum gene length in bp; shorter genes are excluded |
+| `group_by` *(kw-only)* | `str \| None` | `"group"` | `md.obs` column for per-group mean lines; pass `None` for per-sample lines only |
+| `max_genes` *(kw-only)* | `int \| None` | `None` | Optional cap on the number of genes used; `None` uses all qualifying genes |
+| `ax` *(kw-only)* | `Axes \| None` | `None` | Existing axes to draw on; creates a new figure if `None` |
+| `figsize` *(kw-only)* | `tuple[float, float]` | `(8, 4)` | Figure size in inches when `ax` is `None` |
+| `save` *(kw-only)* | `str \| None` | `None` | Filename stem (writes `figures/<save>.png` at 150 dpi and closes the figure) |
+
+### Returns
+
+`(fig, ax)` — `tuple[matplotlib.figure.Figure, matplotlib.axes.Axes]`.
 
 ### Example: combining both metaplots
 
 ```python
-import matplotlib.pyplot as plt
-
-fig, axes = plt.subplots(1, 2, figsize=(18, 5))
-
-ep.pl.tss_metaplot(md, gtf=gtf_path, ax=axes[0])
-axes[0].set_title("TSS Metaplot")
-
-ep.pl.gene_body_metaplot(md, gtf=gtf_path, ax=axes[1])
-axes[1].set_title("Gene Body Metaplot")
-
-fig.tight_layout()
-fig.savefig("metaplots_combined.png", dpi=300)
+fig, axes = ep.pl.figure_grid(
+    panels={
+        "A": (ep.pl.tss_metaplot, dict(md=md, gtf_path=gtf_path, window_bp=2000)),
+        "B": (ep.pl.gene_body_metaplot, dict(md=md, gtf_path=gtf_path, flank_bp=2000)),
+    },
+    layout="A B",
+    figsize=(13, 4.5),
+    save="metaplots_combined",
+    md=md,
+)
 ```
 
 ### Notes on GTF files
 
-- Use a comprehensive GTF such as GENCODE or Ensembl for best coverage.
-- The GTF must contain `gene` or `transcript` feature entries with `gene_id`
-  attributes.
-- Compressed GTF files (`.gtf.gz`) are supported.
+- Standard GENCODE or Ensembl GTF/GFF3 files (plain or `.gz`) are supported.
+- Both functions share epykit's bounded LRU GTF cache, so calling
+  `tss_metaplot` followed by `gene_body_metaplot` with the same `gtf_path`
+  avoids re-parsing the file.

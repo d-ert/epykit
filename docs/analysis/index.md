@@ -2,46 +2,54 @@
 
 The `ep.tl.*` namespace contains all analysis tools in epykit. Functions operate
 on a `MethylData` object and store results in `md.obs`, `md.varm`, or `md.uns`
-depending on the output type.
+depending on the output type (except `diagnose_dmr_calling()`, which returns a
+diagnostic dictionary).
 
 ## Analysis Functions
 
 | Function | Description |
 |----------|-------------|
-| [`tl.qc()`](qc.md) | QC metrics (global methylation, coverage, clinical checks) |
+| [`tl.qc()`](qc.md) | Per-sample QC metrics (global methylation, coverage uniformity, opt-in clinical checks) |
 | [`tl.dmc()`](dmc.md) | Per-CpG differential methylation calling |
-| [`tl.dmr()`](dmr.md) | Differentially methylated region calling |
-| [`tl.annotate()`](annotate.md) | Gene-feature and CpG-island annotation |
+| [`tl.dmr()`](dmr.md) | Differentially methylated region calling (`regional_gls` default, plus `chain_merge`, `tile`, `sliding_window`) |
+| [`tl.diagnose_dmr_calling()`](dmr.md#dmr-calling-diagnostics) | Classify missed reference DMRs into actionable root-cause buckets |
+| [`tl.annotate()`](annotate.md) | Gene-feature and CpG-island annotation for DMCs and DMRs |
 
 ## Typical Pipeline
 
-The standard analysis flow follows a linear progression:
-
 ```
-QC  -->  DMC  -->  DMR  -->  annotate
+QC  -->  DMR (regional_gls / tile)  -->  annotate
+     \-> DMC  -->  DMR (chain_merge / sliding_window)  -->  annotate
 ```
 
-1. **QC** -- Assess data quality (coverage, conversion rate, sample identity).
-   Remove or flag problematic samples before testing.
+1. **QC** -- Assess data quality (global methylation, coverage breadth,
+   optional conversion rate and clinical checks).
 2. **DMC** -- Identify individual CpG sites with significant methylation
-   differences between groups.
-3. **DMR** -- Aggregate nearby significant CpGs into differentially methylated
-   regions.
-4. **Annotate** -- Map DMCs and DMRs to gene features (promoters, exons, etc.)
-   and CpG-island context (island, shore, shelf, open-sea).
+   differences between groups (or across multi-group / covariate designs).
+3. **DMR** -- Identify differentially methylated regions. The default caller
+   (`method="regional_gls"`) and `method="tile"` operate directly on `md.store`
+   without requiring a prior `ep.tl.dmc()` call; DMC-derived callers
+   (`method="chain_merge"` and `method="sliding_window"`) consume the DMC table
+   or streaming `DMCStore`.
+4. **Annotate** -- Map DMCs and DMRs to gene features (promoters, UTRs, exons,
+   introns, TTS, noncoding, intergenic) and CpG-island context (island, shore,
+   shelf, open-sea).
 
 ```python
 import epykit as ep
 
-md = ep.read_bismark("samples.csv", treatment_group="tumor",
-                     control_group="normal", assembly="hg38")
+md = ep.read_bismark(
+    "samples.csv",
+    treatment_group="tumor",
+    control_group="normal",
+    assembly="hg38",
+)
 ep.pp.filter_coverage(md)
-ep.pp.normalize_coverage(md)
 ep.pp.set_unite_type(md)
 
 ep.tl.qc(md)
 ep.tl.dmc(md)
-ep.tl.dmr(md)
+ep.tl.dmr(md)  # default: regional_gls (operates directly on md.store)
 ep.tl.annotate(md, gtf="gencode.v44.gtf.gz")
 ```
 
@@ -49,10 +57,15 @@ ep.tl.annotate(md, gtf="gencode.v44.gtf.gz")
 
 | Result | Location | Type |
 |--------|----------|------|
-| Per-sample QC metrics | `md.obs` | Polars DataFrame |
-| DMC tables | `md.dmc` | Polars DataFrame |
-| DMR table | `md.uns["dmr"]` | Polars DataFrame |
-| DVR table | `md.uns["dvr"]` | Polars DataFrame |
+| Per-sample QC summary | `md.obs` | Polars DataFrame |
+| Global methylation report | `md.uns["qc_global_methylation"]` | Polars DataFrame |
+| Coverage uniformity report | `md.uns["qc_coverage_uniformity"]` | Polars DataFrame |
+| Sex check results (opt-in) | `md.uns["qc_sex_check"]` | Polars DataFrame |
+| Sample correlations (opt-in) | `md.uns["qc_sample_correlation"]` | Polars DataFrame |
+| DMC table | `md.varm["dmc_<test>"]` (shortcut: `md.dmc`) | Polars DataFrame |
+| Annotated DMC table | `md.varm["dmc_<test>_annotated"]` | Polars DataFrame |
+| DMC run metadata & store path | `md.uns["dmc"]` | dict |
+| Filtered DMR calls | `md.uns["dmr"]` | Polars DataFrame |
+| All `regional_gls` candidate regions | `md.uns["dmr_candidates"]` | Polars DataFrame |
+| DMR parameters & provenance | `md.uns["dmr_params"]` | dict |
 | Annotation metadata | `md.uns["annotation"]` | dict |
-| Sex check results | `md.uns["qc_sex_check"]` | Polars DataFrame |
-| Sample correlations | `md.uns["qc_sample_correlation"]` | Polars DataFrame |

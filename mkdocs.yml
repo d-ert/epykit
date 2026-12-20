@@ -10,16 +10,6 @@ copyright: Copyright &copy; 2025-2026 Deniz Ertuğrul
 docs_dir: docs
 site_dir: site
 
-exclude_docs: |
-  history/
-  review/
-  reviews/
-  superpowers/
-  benchmarks/
-  STATISTICAL_REPAIR_HANDOFF.md
-  calibration_2026_09.md
-  regional-gls-benchmark-2026-10-10.md
-
 theme:
   name: material
   language: en

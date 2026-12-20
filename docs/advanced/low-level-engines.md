@@ -1,20 +1,15 @@
 # Low-level Engines
 
-The `ep.tl.*` wrappers (e.g., `ep.tl.dmc()`, `ep.tl.dmr()`) are the
-recommended entry points for most users. They handle parameter validation,
-result storage, caching, and MethylData bookkeeping automatically.
+The `ep.tl.*` wrappers (`ep.tl.dmc()`, `ep.tl.dmr()`, `ep.tl.qc()`,
+`ep.tl.annotate()`) are the recommended entry points for standard workflows.
+This page documents the lower-level engines they call internally, for custom
+pipelines, benchmarking, or direct store-level control.
 
-The functions documented on this page are the underlying engines that `ep.tl.*`
-calls internally. Use them when you need direct control: custom pipelines,
-non-standard workflows, benchmarking, or building your own higher-level
-abstractions.
-
-!!! warning "1.0 import path"
-    Several DMC-level engines (`process_chromosomes_dmc`,
+!!! warning "1.0 import paths (retained in 1.2)"
+    Five low-level DMC functions (`process_chromosomes_dmc`,
     `apply_multiple_testing_correction`, `empirical_fdr_for_dmc`,
-    `fisher_exact_vectorized`, `shrink_meth_diff`) were removed from the
-    top-level `epykit.*` namespace in 1.0. They remain importable from
-    their owning submodule:
+    `fisher_exact_vectorized`, `shrink_meth_diff`) were demoted from the
+    top-level `epykit.*` namespace in 1.0. Import them from `epykit.dmc`:
 
     ```python
     from epykit.dmc import (
@@ -26,228 +21,317 @@ abstractions.
     )
     ```
 
-    The bare `ep.<name>` access still resolves via a `__getattr__` shim
-    that emits `DeprecationWarning`; the shim is scheduled for removal in
-    1.2. The samples below use the new explicit import path; older `ep.X`
-    snippets will continue to run for the 1.x series.
+    Top-level `epykit.<name>` access still resolves via a `__getattr__` shim
+    with `DeprecationWarning`; the shim is **retained in 1.2 and scheduled for
+    removal in a future major release**.
 
-## DMC Engines
+## DMC Engines (`epykit.dmc`)
 
-### process_chromosomes_dmc
+### `process_chromosomes_dmc`
 
-Per-chromosome streaming DMC accumulator. This is the core function that
-iterates over chromosomes, runs the selected statistical test on each, and
-writes results to a `DMCStore`.
+Per-chromosome streaming DMC engine. Runs one of `lr`, `glm`, `welch_t`,
+`fisher` (or internal `glm_contrast`) and returns either a `pl.DataFrame`
+(`return_store=False`, default) or a streaming `DMCStore`
+(`return_store=True`).
 
 ```python
 from epykit.dmc import process_chromosomes_dmc
 
 dmc_store = process_chromosomes_dmc(
-    store="methylstore/",
-    samples={"treatment": ["t1", "t2"], "control": ["c1", "c2"]},
+    methylstore_path="methylstore/.cache/filtered",
+    samples_treatment=["t1", "t2", "t3"],
+    samples_control=["c1", "c2", "c3"],
     test="lr",
-    dispersion="eb",
     chromosomes=["chr1", "chr2"],
-    output_dir=".cache/dmc/lr/",
+    unite=False,
+    dispersion="eb",
+    reference="adaptive",
+    canonical_only=False,
+    out_dir="methylstore/.cache/dmc/lr",
+    return_store=True,
 )
 ```
 
-Returns a `DMCStore` with one parquet file per chromosome.
+Key keyword-only options: `backend="sequential"`, `n_workers=None`,
+`glm_backend="cpu"`, `out_dir=None`, `return_store=False`, `smoothing=False`,
+`smoothing_span_bp=500`, `sep_fallback=False`, `sep_threshold=0.9`,
+`canonical_only=False`.
 
-### apply_multiple_testing_correction
+### `apply_multiple_testing_correction`
 
-BH or Storey correction on a `DMCStore` or a Polars/pandas DataFrame. When
-given a `DMCStore`, it streams through chromosomes in two passes (count, then
-correct) to avoid loading the full genome into memory.
+Multiple-testing correction for a **Polars `pl.DataFrame`** or a **`DMCStore`**
+(matching return type).
 
 ```python
 from epykit.dmc import apply_multiple_testing_correction
 
-# On a DMCStore (streaming, in-place: writes corrected per-chrom parquets)
-apply_multiple_testing_correction(dmc_store, method="fdr_bh")
+# Streaming on a DMCStore (loads p-values into a 1D float64 array, writes qvalue/reject back per chrom)
+dmc_store = apply_multiple_testing_correction(dmc_store, method="fdr_bh")
 
-# On a DataFrame (in-memory)
-corrected_df = apply_multiple_testing_correction(dmc_df, method="fdr_tsbh")
+# In-memory on a Polars DataFrame
+corrected_df = apply_multiple_testing_correction(
+    dmc_df,
+    method="fdr_tsbh",
+    pvalue_col="pvalue",
+    qvalue_col="qvalue",
+)
 ```
 
-Supported methods: `"fdr_bh"` (Benjamini-Hochberg), `"fdr_tsbh"` (two-stage BH).
+Supported `method` values (5 choices): `"fdr_bh"` (default), `"fdr_by"`,
+`"fdr_tsbh"`, `"fdr_tsbky"`, and `"fdr_storey"`.
 
-### empirical_fdr_for_dmc
+### `empirical_fdr_for_dmc`
 
-Permutation-based empirical FDR. Shuffles treatment/control labels `n_perm`
-times, re-runs the test, and estimates an empirical null distribution.
+Westfall-Young min-P permutation empirical FDR for two-group binary DMC runs.
+Replays the observed engine knobs (including `smoothing` and `sep_fallback`)
+across `n_perm` shuffled label assignments and appends `empirical_pvalue` and
+`empirical_qvalue`.
 
 ```python
 from epykit.dmc import empirical_fdr_for_dmc
-empirical_fdr_for_dmc(md, n_perm=100, test="lr")
+
+dmc_with_emp = empirical_fdr_for_dmc(
+    methylstore_path="methylstore/.cache/filtered",
+    samples_treatment=["t1", "t2", "t3"],
+    samples_control=["c1", "c2", "c3"],
+    observed_dmc=dmc_df,
+    n_perm=100,
+    seed=42,
+    n_jobs=4,
+    test="lr",
+    dispersion="eb",
+)
 ```
 
-Adds `empirical_pvalue` and `empirical_qvalue` columns to the DMC result.
+### `fisher_exact_vectorized`
 
-### fisher_exact_vectorized
-
-Vectorized Fisher exact test for 2x2 contingency tables. Operates on arrays
-of (a, b, c, d) values and returns p-values and odds ratios.
+Vectorized two-sided Fisher exact test on 2x2 contingency tables. Returns
+`(pvals, log2_or)`, where `log2_or` is the Haldane-Anscombe (`+0.5`)
+corrected $\log_2$ odds ratio:
 
 ```python
 import numpy as np
 from epykit.dmc import fisher_exact_vectorized
 
-a = np.array([10, 20, 5])
-b = np.array([5, 10, 15])
-c = np.array([3, 8, 12])
-d = np.array([12, 2, 8])
+meth_a = np.array([10, 20, 5])
+unmeth_a = np.array([5, 10, 15])
+meth_b = np.array([3, 8, 12])
+unmeth_b = np.array([12, 2, 8])
 
-pvalues, odds_ratios = fisher_exact_vectorized(a, b, c, d)
+pvalues, log2_or = fisher_exact_vectorized(meth_a, unmeth_a, meth_b, unmeth_b)
 ```
 
-Used internally by the `fisher` test backend and the separation fallback
-option (`sep_fallback=True`).
+## DMR Engines (`epykit.dmr` and `epykit._regional_gls`)
 
-## DMR Engines
+### `epykit._regional_gls` (Default `regional_gls` Engine)
 
-### ep.call_dmr_chain_merge
-
-DSS-style chain-merge DMR caller. Takes a DMC DataFrame (or iterates over a
-DMCStore) and chains consecutive significant CpGs into regions.
+Low-level primitives backing `ep.tl.dmr(md, method="regional_gls")`:
 
 ```python
-dmr_df = ep.call_dmr_chain_merge(
-    dmc_df,
-    alpha=1e-4,
-    min_abs_meth_diff=0.10,
-    dis_merge_bp=500,
+from epykit._regional_gls import (
+    run_regional_gls,
+    fit_region,
+    discover_regions,
+    calibrate_regions,
+    transform_counts,
+    covariance_precision,
+)
+
+# Full pipeline directly on a MethylData object -> (filtered_df, all_candidates_df, params_dict)
+dmrs, candidates, params = run_regional_gls(
+    md,
+    window_bp=500,
     min_cpgs=3,
-    pct_sig=0.5,
-    minlen_bp=50,
+    max_gap=500,
+    min_length=50,
+    min_effect=0.1,
+    n_perm=20,
+    seed=42,
+    q_cutoff=0.05,
 )
 ```
 
-Returns a Polars DataFrame of DMR regions. See [DMR Calling](../analysis/dmr.md)
-for the full parameter reference.
+### `call_dmr_chain_merge` and `DMR_PRESETS`
 
-### ep.call_dmr_sliding_window
+DSS-style directional chain-merging with complete-interval-family BY
+correction. Accepts a `pl.DataFrame`, a `DMCStore`, or a `DMCStore` path:
 
-Sliding-window DMR engine. Combines per-CpG p-values within overlapping windows
-using signed Stouffer's Z.
+```python
+import epykit as ep
+
+dmr_df = ep.call_dmr_chain_merge(
+    dmc_store,
+    preset="default",  # or explicit alpha, min_abs_meth_diff, dis_merge_bp, min_cpgs, pct_sig, minlen_bp
+)
+
+# Inspect presets
+print(ep.DMR_PRESETS.keys())  # dict_keys(['strict', 'default', 'permissive'])
+```
+
+### `call_dmr_tile_based`
+
+Direct count-store fixed-width tile caller (also supports covariate design
+matrices `design_full`, `design_reduced`, `coef_idx`):
+
+```python
+from epykit.dmr import call_dmr_tile_based
+
+tile_dmrs = call_dmr_tile_based(
+    methylstore_path="methylstore/.cache/filtered",
+    samples_treatment=["t1", "t2", "t3"],
+    samples_control=["c1", "c2", "c3"],
+    tile_size_bp=1000,
+    test="lr",
+    min_cpgs_per_tile=5,
+    alpha=0.05,
+    min_abs_meth_diff=0.1,
+    unite=False,
+    merge_adjacent=True,
+    canonical_only=False,
+)
+```
+
+### `call_dmr_sliding_window`
+
+Legacy two-pointer CpG-anchored sliding-window caller over a `pl.DataFrame`,
+`DMCStore`, or `DMCStore` path:
 
 ```python
 dmr_df = ep.call_dmr_sliding_window(
     dmc_store,
     window_bp=500,
     step_bp=250,
+    min_cpgs=5,
+    min_sites_significant=3,
+    alpha=0.05,
+    min_abs_meth_diff=0.1,
 )
 ```
 
-### ep.DMR_PRESETS
+### `empirical_fdr_for_dmr` and `empirical_fdr_for_chain_merge`
 
-Dictionary of parameter bundles for `call_dmr_chain_merge`. Each preset is a
-dict of keyword arguments.
-
-```python
-print(ep.DMR_PRESETS.keys())
-# dict_keys(['strict', 'default', 'permissive'])
-
-# Use a preset directly
-dmr_df = ep.call_dmr_chain_merge(dmc_df, **ep.DMR_PRESETS["strict"])
-```
-
-## Smoothing Engines
-
-### ep.smooth_methylation_gaussian
-
-Gaussian-kernel smoothing of methylation values in the methylstore.
+Permutation FDR harnesses for `tile` and `chain_merge` (`fdr_method="max_t"` or
+`"region"`):
 
 ```python
-ep.smooth_methylation_gaussian(store, bandwidth_bp=200)
-```
+from epykit.dmr import empirical_fdr_for_dmr, empirical_fdr_for_chain_merge
 
-### ep.smooth_methylation_bsmooth
+tile_emp = empirical_fdr_for_dmr(
+    methylstore_path="methylstore/.cache/filtered",
+    samples_treatment=["t1", "t2", "t3"],
+    samples_control=["c1", "c2", "c3"],
+    observed_dmr=tile_dmrs,
+    n_perm=100,
+    seed=42,
+    n_jobs=4,
+    fdr_method="region",
+    tile_size_bp=1000,
+    test="lr",
+)
 
-BSmooth-style local-likelihood smoothing. Fits a local weighted regression to
-methylation fractions, accounting for read-count uncertainty.
-
-```python
-ep.smooth_methylation_bsmooth(store, bandwidth_bp=1000, min_coverage=1)
-```
-
-Both smoothing engines write results to the `.cache/` hierarchy and operate
-one chromosome at a time.
-
-## DVC / DVR Engines
-
-### ep.process_chromosomes_dvc
-
-Streaming engine for differential variability calling (DVC). Analogous to
-`process_chromosomes_dmc` but tests for differences in methylation variance
-rather than mean.
-
-```python
-dvc_store = ep.process_chromosomes_dvc(
-    store="methylstore/",
-    samples={"treatment": ["t1", "t2"], "control": ["c1", "c2"]},
+cm_emp = empirical_fdr_for_chain_merge(
+    methylstore_path="methylstore/.cache/filtered",
+    samples_treatment=["t1", "t2", "t3"],
+    samples_control=["c1", "c2", "c3"],
+    observed_dmr=dmr_df,
     chromosomes=["chr1", "chr2"],
+    dmc_kwargs={"test": "lr", "unite": False, "dispersion": "eb"},
+    chain_merge_kwargs={"preset": "default"},
+    dmc_fdr_method="fdr_bh",
+    min_mean_qvalue=0.05,
+    n_perm=100,
+    seed=42,
+    n_jobs=4,
+    fdr_method="region",
 )
 ```
 
-### ep.call_dvr_density
+## Smoothing Engines (`epykit.dmr`)
 
-DVR density aggregation. Groups significant DVCs into differentially variable
-regions using a kernel-density approach.
+### `ep.smooth_methylation_gaussian`
+
+Coverage-weighted Gaussian-kernel smoother. Writes a Hive-partitioned sidecar
+Parquet store when `output_path` is provided (returns `None`), or returns a
+`pl.DataFrame` when `output_path=None`:
 
 ```python
-dvr_df = ep.call_dvr_density(dvc_df, bandwidth_bp=1000, min_dvcs=3)
+ep.smooth_methylation_gaussian(
+    methylstore_path="methylstore/.cache/filtered",
+    samples=["t1", "t2", "c1", "c2"],
+    bandwidth=1000,
+    grid_resolution_bp=None,
+    output_path="methylstore/.cache/smoothed",
+)
+```
+
+### `ep.smooth_methylation_bsmooth`
+
+Hansen et al. (2012) local weighted-polynomial regression smoother (Numba
+accelerated):
+
+```python
+ep.smooth_methylation_bsmooth(
+    methylstore_path="methylstore/.cache/filtered",
+    samples=["t1", "t2", "c1", "c2"],
+    ns=70,
+    h_bp=1000,
+    degree=2,
+    min_cpgs_for_smooth=3,
+    output_path="methylstore/.cache/smoothed",
+)
 ```
 
 ## Utility Engines
 
-### ep.build_design
+### `ep.build_design`
 
-Build a design matrix from a Wilkinson-style formula string and an observation
-DataFrame.
+Construct full and reduced patsy design matrices aligned row-for-row with
+`samples_ordered`:
 
 ```python
 import polars as pl
+import epykit as ep
 
-obs = pl.DataFrame({
-    "sample_id": ["t1", "t2", "c1", "c2"],
-    "group": ["tumor", "tumor", "normal", "normal"],
-    "age": [55, 62, 48, 71],
-})
+obs = pl.DataFrame(
+    {
+        "sample_id": ["t1", "t2", "c1", "c2"],
+        "treatment": [1, 1, 0, 0],
+        "age": [55, 62, 48, 71],
+    }
+)
 
-design, contrast_vector = ep.build_design("~ group + age", obs)
+X_full, X_reduced, coef_idx, term_names, formula_used = ep.build_design(
+    obs,
+    samples_ordered=["t1", "t2", "c1", "c2"],
+    formula="~ treatment + age",
+)
+
+# Multi-group / contrast mode (returns 6-tuple with patsy DesignInfo):
+X_full, X_reduced, coef_idx, term_names, formula_used, design_info = ep.build_design(
+    obs,
+    samples_ordered=["t1", "t2", "c1", "c2"],
+    formula="~ treatment + age",
+    require_treatment_col=False,
+    return_design_info=True,
+    reference_level=None,
+)
 ```
 
-Used internally by the `glm` test backend when `formula=` is specified in
-`ep.tl.dmc()`.
+### `ep.DMCStore`
 
-### ep.DMCStore
-
-The persistent per-chromosome DMC result store. See
-[Methylstore Internals](methylstore.md) for the full description of its layout
-and design rationale.
+Persistent per-chromosome DMC result store handle (see
+[Methylstore Internals](methylstore.md#dmcstore)):
 
 ```python
-dmc_store = ep.DMCStore(".cache/dmc/lr/")
-df = dmc_store.to_dataframe()            # concatenate all chromosomes
-for chrom_df in dmc_store.iter_chromosomes():  # stream one at a time
-    print(chrom_df.shape)
+import epykit as ep
+
+dmc_store = ep.DMCStore.open("methylstore/.cache/dmc/lr")
+print(f"{len(dmc_store):,} total sites across {len(dmc_store.chroms())} chroms")
+
+# Stream one chromosome at a time
+for chrom, chrom_df in dmc_store.iter_chroms():
+    print(chrom, chrom_df.shape)
+
+# Or materialize the entire table
+df = dmc_store.to_dataframe()
 ```
-
-## When to Use These Engines
-
-Use the low-level engines when:
-
-- You are building a **custom pipeline** that does not follow the standard
-  preprocess-test-annotate workflow.
-- You need to **benchmark** individual components (e.g., compare the runtime of
-  `lr` vs `welch_t` on a single chromosome).
-- You want to run a test on **data not managed by MethylData** (e.g., a
-  DataFrame you constructed manually).
-- You are implementing a **new DMR method** that consumes DMCStore output.
-- You need to apply **multiple testing correction separately** from the DMC
-  calling step.
-
-For standard analyses, prefer `ep.tl.dmc()`, `ep.tl.dmr()`, and the other
-`ep.tl.*` wrappers. They handle caching, result storage, parameter validation,
-and MethylData state management automatically.

@@ -1,92 +1,91 @@
 # Changelog
 
-The full version history is maintained in the project's
-[`CHANGELOG.md`](https://github.com/d-ert/epykit/blob/main/CHANGELOG.md)
-at the repository root. Deprecated names that still work, and what replaces
-them, are listed on the [Deprecations](deprecations.md) page.
+The full version history is maintained in
+[`CHANGELOG.md`](https://github.com/d-ert/epykit/blob/main/CHANGELOG.md) at the
+repository root. Active deprecated names and replacements are listed on the
+[Deprecations](deprecations.md) page.
 
-## 1.2.0 highlights (2026-09-09)
+## Unreleased / Current Highlights
 
-1.2 lands the post-1.1 salvage and refactor work. No public API was removed,
-and defaults are unchanged.
+- **Promoted `regional_gls` (`min_cpgs=3, n_perm=20`) to the default DMR caller.**
+  `ep.tl.dmr()` and `epykit dmr` now default to `method="regional_gls"`, which
+  operates directly on `md.store` without requiring a prior DMC pass, runs
+  precision-weighted multiscale tricube discovery and analytical donor-REML
+  spatial GLS, calibrates via full-discovery label permutations, caches full
+  candidates under `.cache/regional_gls/`, and stores filtered calls in
+  `md.uns["dmr"]` alongside all pre-filter candidates in
+  `md.uns["dmr_candidates"]`.
+- **`regional_gls` schema & CLI parity.** Added `dmr_type`
+  (`"hyper"` / `"hypo"` / `"mixed"`) to `regional_gls` output tables for full
+  parity with `ep.pl.*`, `md.report()`, and CLI summaries. `epykit dmr` now
+  exposes `--method regional_gls` (default), `--boundary-min-effect`,
+  `--n-workers`, `--fdr-method {region,max_t}`, and `--canonical-only`;
+  `epykit annotate` exposes `--refgene` and `--gene-type-filter`.
+- **Streaming chromosome-by-chromosome ingestion & Numba kernels.**
+  `convert.py` and `_convert_kernels.py` stream `.cov` / `.bedGraph` /
+  12-column combined-strand BED batches via Polars `collect_batches()`, run
+  Numba `@njit` kernels for FASTA strand inference and CpG-dyad merging,
+  overlap merging and Zstd Parquet writes with decompression, and record
+  `merge_strands` in the per-sample raw manifest.
+- **Bounded sample-level auto-parallelism & CLI coordinate flag.**
+  `read_bismark()`, `read_methyldackel()`, `read_combined_strand_bed()`, and
+  `read_nfcore_methylseq()` accept `merge_strands=True` and `n_jobs=None`
+  (bounded auto-parallelism `min(max(1, cpu_count // 3), 8, n_uncached)`).
+  `epykit convert` exposes `--coordinate-base {auto,one_based,zero_based}`.
+- **Read-only HPC Numba cache safeguard.** `_ensure_numba_cache_dir()` in
+  `src/epykit/_config.py` redirects `NUMBA_CACHE_DIR` to a writable temporary
+  directory before importing `@njit(cache=True)` modules when `site-packages`
+  and `$HOME/.cache` are read-only (e.g. Singularity/Apptainer/SLURM).
 
-- **Deprecations retained.** Every deprecated surface stays. Its warning no
-  longer names a removal release; `docs/reference/deprecations.md` lists the
-  names, replacements and schedules.
-- **ASM phasing is bisulfite-safe.** `call_asm` / `tl.asm` phase a read only
-  when its Bismark `XG` strand cannot convert either allele. Fabricated sites
-  disappear and anchor counts fall; this changes ASM output on purpose.
-- **Opt-in region FDR.** `tl.dmr(..., empirical_fdr=True, fdr_method="region")`
-  selects the count-ratio target-decoy estimator, and `method="chain_merge"`
-  now supports permutations.
-- **Opt-in canonical chromosome filtering.** `canonical_only=True` at
-  ingestion, in `tl.dmc` and in tile DMR calling; `--canonical-only` on
-  `convert`, `dmc` and `dmr`.
-- **DMC smoothing on the CLI.** `epykit dmc --smoothing --smoothing-span-bp`
-  forwards DSS-style count smoothing to the `lr` engine.
-- **Internals.** `epykit.cli` is a package, `tl.dmc` runs as stages, engine
-  facts live in one registry and each engine has its own runner. Engine
-  output is unchanged.
-- **Fixes.** BAM region calls are clipped to the requested window, the resume
-  fingerprint keys on smoothing, conversion replaces a sample's partitions
-  only after a successful write, and the permutation FDR counts exclude
-  missing statistics and apply the observed tile cutoff.
+## 1.2.0 Highlights (2026-09-09)
 
-## 1.1.0 highlights (2026-09-05)
+1.2 landed refactor, empirical FDR, and chromosome-filtering additions with no
+public API removals:
 
-1.1 is a maintenance release: the pre-submission review fixes, a redesigned
-HTML report, and a tighter build. No public API was removed.
+- **Deprecations retained.** Retained deprecated surfaces (`pp.unite`,
+  `log2_odds_ratio`, `csv*` aliases, top-level DMC `__getattr__` shim,
+  `_analysis_root`, `use_smoothed=True`) with updated schedules on
+  [Deprecations](deprecations.md).
+- **Opt-in region empirical FDR & `chain_merge` permutations.** Added
+  `fdr_method="region"` (count-ratio target-decoy FDR) alongside `"max_t"`,
+  and wired permutation empirical FDR for `method="chain_merge"`.
+- **Opt-in canonical chromosome filtering.** Added `canonical_only=True` at
+  ingestion, in `tl.dmc`, and in DMR calling, plus `--canonical-only` on the
+  CLI (`convert`, `dmc`, `dmr`).
+- **DSS-style count smoothing on the CLI.** Added `epykit dmc --smoothing
+  --smoothing-span-bp` for `test="lr"`.
+- **Modular internals.** Split the CLI into `src/epykit/cli/`, staged
+  `tl.dmc` into `_dmc_stages.py` / `_dmc_config.py`, centralised engine
+  metadata in `_dmc_engines.py`, and split per-engine runners in `dmc.py`.
+- **Correctness fixes.** Resume fingerprints key on `smoothing` and
+  `canonical_only`; sample conversion promotes partition directories atomically
+  only after all writes succeed; permutation FDR excludes missing statistics
+  and mirrors the observed `min_mean_qvalue` cutoff.
 
-- **Python >= 3.10.** Python 3.9 reached end of life; the CI matrix is
-  `{ubuntu, windows} × {3.10, 3.12, 3.13}`.
-- **The `dev` extra is gone.** Contributor tooling lives in
-  `[dependency-groups]`: `uv sync --group dev` or
-  `pip install -e . --group dev` (pip >= 25.1). The user-facing extras
-  (`all`, `report`, `export`, ...) are unchanged, and `uv.lock` is enforced
-  in CI.
-- **Bismark `.cov` coordinates.** Standard 1-based Bismark coverage is now
-  shifted onto the 0-based store correctly. The raw-store manifest moved to
-  version 2, so a store built from real `.cov` files is rebuilt on the next
-  `read_bismark`.
+## 1.1.0 Highlights (2026-09-05)
+
+- **Python >= 3.10.** Dropped Python 3.9; contributor tooling moved to
+  `[dependency-groups]` (`uv sync --group dev` / `pip install -e . --group dev`).
+- **Bismark `.cov` coordinate fix (manifest v2).** `coordinate_base="auto"`
+  detects 1-based Bismark `.cov` input (`start == end`) and shifts to 0-based
+  store coordinates automatically.
 - **Redesigned HTML report.** `md.report()` / `epykit report` render a
-  MultiQC-style dashboard; `self_contained=True` (the default) embeds Plotly
-  so the file works offline.
-- **Region-level annotation.** `tl.annotate()` applies gene features and
-  CpG-island context to the DMR table; `pl.genomic_context_bar()` and
-  `pl.cpg_island_pie()` accept `level="dmr"`.
-- **Deprecations deferred.** The `log2_odds_ratio` column and the
-  `epykit.dmr_hmm` shim, announced for removal in 1.1, are retained and now
-  scheduled for 1.2.
+  MultiQC-style dashboard (`self_contained=True` default).
+- **Region-level annotation.** `tl.annotate()` annotates both DMCs and DMRs
+  with gene features and CpG-island context; `pl.genomic_context_bar()` and
+  `pl.cpg_island_pie()` support `level="dmr"`.
+- **Statistical & I/O fixes.** Exact non-central *t* `qc.power()` with
+  `dispersion` and `n_tests`; chromosome-name overlap checks in annotation;
+  Welch *t* CI uses *t*(Satterthwaite df); `aggregate_regions` uses range joins
+  for overlapping BEDs; streaming per-chromosome BedGraph/BigWig exports.
 
-## 1.0.0 highlights (2026-06-02)
+## 1.0.0 Highlights (2026-06-02)
 
-1.0 is the SemVer-stable release. Three targeted breaking changes shipped at
-the major-version cutover; each carries a deprecation shim so 0.7.6 code
-continues to run with warnings.
+- **SemVer-stable release.** Renamed `pp.unite()` to `pp.set_unite_type()`,
+  demoted 5 low-level DMC functions to `epykit.dmc` (with `__getattr__` shim),
+  added `MethylData.analysis_root`, added CLI `chain_merge` support, and
+  enabled default sibling TSV auto-export (`--tsv` / `--no-tsv` /
+  `EPYKIT_NO_AUTO_TSV`).
 
-- **`pp.unite()` renamed to `pp.set_unite_type()`.** The old name suggested
-  a verb performing a union; the function only writes a state marker. The
-  old name continues to work as a deprecation wrapper through 1.x.
-- **`method="hmm"` removed from `tl.dmr`** (deprecated in 0.7.5). Use
-  `method="segment"` -- same rule-based 3-state segmenter, honest name.
-- **`process_chromosomes_dmc`, `apply_multiple_testing_correction`,
-  `empirical_fdr_for_dmc`, `fisher_exact_vectorized`, `shrink_meth_diff`
-  removed from the top-level `epykit.*` namespace.** Use the recommended
-  `tl.dmc` wrapper, or import explicitly via `from epykit.dmc import ...`.
-  A `__getattr__` shim continues to accept the old top-level access pattern
-  with a `DeprecationWarning`; removed in 1.2.
-- **CLI `dmr --method` default changed from `tile` to `chain_merge`**,
-  matching the `tl.dmr` library default. Scripts that relied on the
-  implicit tile path must now pass `--method tile` explicitly.
-- **CLI `chain_merge` surface.** `epykit dmr --method chain_merge
-  --dmc-results <dmc.parquet> [--preset strict|default|permissive]`
-  closes the API/CLI parity gap.
-- **CLI auto-emits a sibling `.tsv` from `dmc`, `dmr`, `annotate`, and
-  `qc-report`.** Override with `--csv PATH`, suppress with `--no-csv`, or
-  set `EPYKIT_NO_AUTO_CSV=1` globally. See [CLI Reference](../cli/index.md).
-- **`MethylData.analysis_root`** is the new public name for the
-  analysis-root attribute; `_analysis_root` is a deprecated alias.
-
-For the full Added / Changed / Fixed / Internal breakdown -- and the
-release history before 1.0 -- read the root
-[CHANGELOG.md](https://github.com/d-ert/epykit/blob/main/CHANGELOG.md).
+For the full historical breakdown (including pre-1.0 releases), see the root
+[`CHANGELOG.md`](https://github.com/d-ert/epykit/blob/main/CHANGELOG.md).

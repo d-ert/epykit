@@ -1,100 +1,114 @@
 # Query
 
-Random-access queries on the partitioned Parquet store. No extra index is needed --
-epykit uses Polars predicate pushdown on Parquet row-group statistics to skip
-irrelevant partitions and row groups, making region lookups fast even on whole-genome
-stores with billions of rows.
+Tabix-style random-access queries on the partitioned Parquet methylstore. No separate
+index file is required -- epykit constructs the `sample=*/chrom=*/part-0.parquet` paths
+directly and uses Polars predicate pushdown on Parquet row-group `min(pos)` / `max(pos)`
+statistics to skip non-overlapping row groups before reading data.
 
-All query functions operate on `md.store` (the store path as a string or Path), not on
-the MethylData object itself. This means you can query a store without loading the full
-MethylData object into memory.
+All query functions take `store` (a `str` or `Path` pointing at a partitioned methylstore
+such as `md.store`), not a `MethylData` object, so you can query a store directly without
+loading a saved analysis into memory.
 
 ---
 
-## ep.query.query_region
+## `ep.query.query_region`
 
 Retrieve all CpG measurements within a single genomic region.
 
 ```python
-ep.query.query_region(store, chrom, start, end, samples=None)
+ep.query.query_region(
+    store: str | Path,
+    chrom: str,
+    start: int,
+    end: int,
+    *,
+    samples: Iterable[str] | None = None,
+) -> pl.DataFrame
 ```
 
 **Parameters**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `store` | `str` or `Path` | Path to the methylation Parquet store |
-| `chrom` | `str` | Chromosome name (e.g., `"chr7"`) |
-| `start` | `int` | Region start position (0-based, inclusive) |
-| `end` | `int` | Region end position (0-based, exclusive) |
-| `samples` | `list[str]` or `None` | Optional subset of sample IDs. `None` returns all samples |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `store` | `str \| Path` | required | Path to a partitioned Parquet methylstore (e.g. `md.store`). |
+| `chrom` | `str` | required | Chromosome name matching the partition key (e.g. `"chr7"`). |
+| `start` | `int` | required | 0-based inclusive start coordinate. |
+| `end` | `int` | required | 0-based exclusive end coordinate (must satisfy `end > start`). |
+| `samples` | `Iterable[str] \| None` | `None` | Keyword-only subset of sample IDs. `None` queries all `sample=*` directories in `store`. |
 
 **Returns**
 
-A Polars DataFrame with columns:
+A Polars DataFrame sorted by `["sample_id", "pos"]` with columns:
 
-| Column | Type | Description |
-|--------|------|-------------|
-| `sample_id` | `str` | Sample identifier |
-| `chrom` | `str` | Chromosome |
-| `pos` | `int` | CpG position |
-| `strand` | `str` | `"+"` or `"-"` |
-| `N_meth` | `int` | Methylated read count |
-| `coverage` | `int` | Total read coverage |
-| `beta` | `float` | Methylation fraction (`N_meth / coverage`) |
+| Column | Polars Type | Description |
+|--------|-------------|-------------|
+| `sample_id` | `Utf8` | Sample identifier |
+| `chrom` | `Utf8` | Chromosome name |
+| `pos` | `Int32` | 0-based CpG coordinate |
+| `strand` | `Utf8` | `"+"`, `"-"`, or `"*"` |
+| `N_meth` | `Int32` | Methylated read count |
+| `coverage` | `Int32` | Total read coverage |
+| `beta` | `Float64` | Methylation fraction (`N_meth / coverage`; `null` where `coverage == 0`) |
+
+Returns an empty DataFrame with the same schema when no rows overlap the region.
 
 **Example**
 
 ```python
 import epykit as ep
 
-md = ep.read_methyl("samplesheet.csv", store="methylstore/")
+md = ep.read_bismark(
+    "samplesheet.csv",
+    treatment_group="tumor",
+    control_group="normal",
+    assembly="hg38",
+    store_dir="results/methyl_store",
+)
 
 # Query a region around BRAF
 df = ep.query.query_region(md.store, "chr7", 140_453_000, 140_500_000)
-print(df)
-# shape: (1284, 7)
-# +-----------+------+-----------+--------+--------+----------+-------+
-# | sample_id | chrom| pos       | strand | N_meth | coverage | beta  |
-# +-----------+------+-----------+--------+--------+----------+-------+
-# | tumor_1   | chr7 | 140453012 | +      | 45     | 52       | 0.865 |
-# | tumor_1   | chr7 | 140453089 | +      | 3      | 48       | 0.063 |
-# | ...       | ...  | ...       | ...    | ...    | ...      | ...   |
-# +-----------+------+-----------+--------+--------+----------+-------+
 
-# Query for specific samples only
-df = ep.query.query_region(
-    md.store, "chr7", 140_453_000, 140_500_000,
-    samples=["tumor_1", "normal_1"]
+# Query specific samples only (samples is keyword-only)
+df_sub = ep.query.query_region(
+    md.store,
+    "chr7",
+    140_453_000,
+    140_500_000,
+    samples=["tumor_1", "normal_1"],
 )
 ```
 
 ---
 
-## ep.query.query_regions
+## `ep.query.query_regions`
 
-Batch query for multiple genomic regions. More efficient than calling `query_region`
-in a loop because it groups regions by chromosome partition.
+Batch query over multiple genomic intervals. Iterates over the rows of `regions`, calling
+`query_region()` for each interval and concatenating the results.
 
 ```python
-ep.query.query_regions(store, regions_df, samples=None)
+ep.query.query_regions(
+    store: str | Path,
+    regions: pl.DataFrame,
+    *,
+    samples: Iterable[str] | None = None,
+) -> pl.DataFrame
 ```
 
 **Parameters**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `store` | `str` or `Path` | Path to the methylation Parquet store |
-| `regions_df` | `polars.DataFrame` or `pandas.DataFrame` | Regions with columns `chrom`, `start`, `end`, and optionally `region_id` |
-| `samples` | `list[str]` or `None` | Optional subset of sample IDs |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `store` | `str \| Path` | required | Path to a partitioned Parquet methylstore. |
+| `regions` | `pl.DataFrame` | required | Polars DataFrame with at least columns `chrom`, `start`, `end`. Any extra columns are ignored. |
+| `samples` | `Iterable[str] \| None` | `None` | Keyword-only subset of sample IDs (`None` = all samples). |
 
 **Returns**
 
-A Polars DataFrame with the same columns as `query_region`, plus:
+A Polars DataFrame with the same 7 columns as `query_region()`, plus:
 
-| Column | Type | Description |
-|--------|------|-------------|
-| `region_id` | `str` or `int` | Identifier linking each row back to its source region. Uses the `region_id` column from the input if present, otherwise the row index |
+| Column | Polars Type | Description |
+|--------|-------------|-------------|
+| `region_id` | `Int32` | Always the 0-based row index of the matching row in `regions`. |
 
 **Example**
 
@@ -102,50 +116,56 @@ A Polars DataFrame with the same columns as `query_region`, plus:
 import polars as pl
 import epykit as ep
 
-md = ep.read_methyl("samplesheet.csv", store="methylstore/")
+md = ep.load("results/my_analysis")
 
-# Define regions of interest
 regions = pl.DataFrame({
     "chrom": ["chr7", "chr17", "chr1"],
     "start": [140_453_000, 7_571_000, 11_166_000],
     "end":   [140_500_000, 7_590_000, 11_195_000],
-    "region_id": ["BRAF", "TP53", "MTOR"],
+    "gene":  ["BRAF", "TP53", "MTOR"],  # extra columns are ignored by query_regions
 })
 
 df = ep.query.query_regions(md.store, regions, samples=["tumor_1", "normal_1"])
+# region_id is 0, 1, 2 corresponding to row index in `regions`
 print(df.group_by("region_id").len())
-# shape: (3, 2)
-# +-----------+-----+
-# | region_id | len |
-# +-----------+-----+
-# | BRAF      | 214 |
-# | TP53      | 89  |
-# | MTOR      | 156 |
-# +-----------+-----+
+
+# Attach custom labels by joining on row index
+labeled = df.join(
+    regions.with_row_index("region_id").with_columns(pl.col("region_id").cast(pl.Int32)),
+    on="region_id",
+    how="left",
+)
 ```
 
 ---
 
-## ep.query.query_sites
+## `ep.query.query_sites`
 
-Query exact CpG positions. Useful for targeted lookups such as epigenetic clock CpGs,
-validation panel sites, or specific CpGs from a publication.
+Exact-position lookup returning rows at specified `(chrom, pos)` coordinates. Useful for
+epigenetic clock CpGs, targeted validation panels, or checking specific loci from a
+publication.
 
 ```python
-ep.query.query_sites(store, sites_df, samples=None)
+ep.query.query_sites(
+    store: str | Path,
+    sites: pl.DataFrame,
+    *,
+    samples: Iterable[str] | None = None,
+) -> pl.DataFrame
 ```
 
 **Parameters**
 
-| Parameter | Type | Description |
-|-----------|------|-------------|
-| `store` | `str` or `Path` | Path to the methylation Parquet store |
-| `sites_df` | `polars.DataFrame` or `pandas.DataFrame` | Sites with columns `chrom` and `pos` |
-| `samples` | `list[str]` or `None` | Optional subset of sample IDs |
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `store` | `str \| Path` | required | Path to a partitioned Parquet methylstore. |
+| `sites` | `pl.DataFrame` | required | Polars DataFrame with required columns `chrom` and `pos`. |
+| `samples` | `Iterable[str] \| None` | `None` | Keyword-only subset of sample IDs (`None` = all samples). |
 
 **Returns**
 
-A Polars DataFrame with the same schema as `query_region`.
+A Polars DataFrame with the same 7-column schema as `query_region()`, sorted by
+`["sample_id", "chrom", "pos"]`, restricted to exactly the requested positions.
 
 **Example**
 
@@ -153,16 +173,14 @@ A Polars DataFrame with the same schema as `query_region`.
 import polars as pl
 import epykit as ep
 
-md = ep.read_methyl("samplesheet.csv", store="methylstore/")
+md = ep.load("results/my_analysis")
 
-# Horvath clock CpG sites (example subset)
 clock_sites = pl.DataFrame({
     "chrom": ["chr1", "chr2", "chr6", "chr11"],
     "pos":   [15_865_264, 107_050_538, 11_044_894, 67_418_096],
 })
 
 df = ep.query.query_sites(md.store, clock_sites)
-print(df)
 ```
 
 ---
@@ -171,39 +189,39 @@ print(df)
 
 ### Targeted validation
 
-Look up specific CpGs reported in a publication to verify concordance:
-
 ```python
-published_sites = pl.read_csv("published_dmcs.csv")  # chrom, pos columns
+published_sites = pl.read_csv("published_dmcs.csv")  # columns: chrom, pos
 df = ep.query.query_sites(md.store, published_sites)
 ```
 
-### Region aggregation
-
-Combine `query_regions` with downstream aggregation:
+### Per-region mean beta
 
 ```python
 df = ep.query.query_regions(md.store, promoter_regions, samples=["tumor_1", "normal_1"])
 means = df.group_by(["region_id", "sample_id"]).agg(pl.col("beta").mean())
 ```
 
-### Lightweight access without MethylData
-
-Since queries operate on the store path, you can skip creating a MethylData object
-entirely for quick lookups:
+### Lightweight lookup without loading `MethylData`
 
 ```python
-df = ep.query.query_region("methylstore/", "chr7", 140_453_000, 140_500_000)
+df = ep.query.query_region(
+    "results/methyl_store/.cache/filtered",
+    "chr7",
+    140_453_000,
+    140_500_000,
+)
 ```
 
 ---
 
 ## Performance Notes
 
-- Queries exploit the `chrom=` partition structure of the Parquet store, so only the
-  relevant chromosome directory is scanned.
-- Within each partition, Polars predicate pushdown uses row-group min/max statistics
-  on the `pos` column to skip row groups that fall outside the query range.
-- For batch queries (`query_regions`), regions on the same chromosome are grouped
-  together to minimize the number of file opens.
-- No additional index files are needed beyond the standard Parquet metadata.
+- **Partition pruning**: Every query reads only `sample=<id>/chrom=<chrom>/part-0.parquet`,
+  skipping all other chromosomes in $O(1)$.
+- **Row-group pruning**: Polars predicate pushdown filters `pos` against Parquet row-group
+  min/max statistics. Stores converted with a smaller `row_group_size` (e.g. `10_000` vs.
+  the default `1_000_000`) yield faster single-locus lookups.
+- **Per-chromosome grouping**: `query_sites()` groups requested positions by chromosome and
+  pre-filters on `[min(pos), max(pos) + 1)` so each `(sample, chrom)` partition is opened
+  at most once. `query_regions()` iterates over input rows calling `query_region()` for
+  each interval.

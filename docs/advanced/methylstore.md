@@ -1,16 +1,19 @@
 # Methylstore Internals
 
 The methylstore is the on-disk Parquet structure that backs every `MethylData`
-object. It is designed around two principles: never load the whole genome into
-memory, and make chromosome-streaming analysis the default path.
+object. It is designed around two principles: keep whole-genome count data on
+disk rather than in RAM, and make chromosome-streaming execution the default
+path.
 
 ## Partitioned Parquet Layout
 
-The store uses Hive-style partitioning with two levels:
+Each preprocessing stage stores Hive-partitioned Parquet files keyed by
+`sample=` and `chrom=`:
 
 ```
-methylstore/
+<analysis_root>/.cache/raw/
 ├── sample=tumor_1/
+│   ├── .epykit_raw_manifest.json
 │   ├── chrom=chr1/
 │   │   └── part-0.parquet
 │   ├── chrom=chr2/
@@ -22,160 +25,149 @@ methylstore/
     └── ...
 ```
 
-Each `part-0.parquet` file contains a single sample's data for a single
-chromosome. This layout enables two key optimisations:
+Each `part-0.parquet` holds one sample's data for one chromosome compressed
+with Zstd. This enables:
 
-- **Partition pruning** -- querying a specific sample and chromosome reads only
-  the relevant parquet file, skipping all others.
-- **Predicate pushdown** -- Parquet column statistics and row-group metadata
-  allow the engine to skip row groups that cannot match a filter predicate
-  (e.g., `pos > 10_000_000`).
+- **Partition pruning** -- reading one sample and chromosome touches only its
+  single Parquet file.
+- **Predicate pushdown** -- Parquet row-group statistics skip non-matching
+  coordinate ranges (e.g. `pos >= start & pos < end`).
 
-## Per-CpG Schema
+## Per-CpG Schema (8 Columns)
 
-Each parquet partition stores one row per CpG site with the following columns:
+Every per-CpG partition stores one row per cytosine site (0-based coordinate)
+with these 8 columns:
 
-| Column | Type | Description |
-|--------|------|-------------|
-| `pos` | Int32 | Genomic position (0-based) |
-| `strand` | str | Strand (`+` or `-`) |
-| `context` | str | Cytosine context (`CpG`, `CHG`, `CHH`) |
-| `N_meth` | Int32 | Methylated read count |
-| `N_unmeth` | Int32 | Unmethylated read count |
-| `coverage` | Int32 | Total read count (`N_meth + N_unmeth`) |
+| Column | Polars dtype | Description |
+|--------|--------------|-------------|
+| `chrom` | `Utf8` | Chromosome / contig name |
+| `pos` | `Int32` | Genomic position (0-based) |
+| `strand` | `Utf8` | Strand (`"+"`, `"-"`, or `"*"` when unknown / position-merged without a reference FASTA) |
+| `context` | `Utf8` | Cytosine context (`"CpG"`, `"CHG"`, `"CHH"`) |
+| `N_meth` | `Int32` | Methylated read count |
+| `N_unmeth` | `Int32` | Unmethylated read count |
+| `coverage` | `Int32` | Total read count (`N_meth + N_unmeth`) |
+| `sample` | `Utf8` | Sample identifier |
 
-Int32 is used instead of Int64 to halve storage and I/O for columns that never
-exceed 32-bit range.
+`Int32` halves storage and I/O compared to `Int64` for positions and read
+counts.
+
+## Streaming Ingestion & Bounded Parallelism
+
+`convert.py` and `_convert_kernels.py` stream input files (`.cov[.gz]`,
+`.bedGraph[.gz]`, 12-column combined-strand BED) without materialising a full
+sample in memory:
+
+- Projects only the required columns, streams batches via Polars
+  `collect_batches()`, detects contiguous chromosome runs via `chrom.rle()`,
+  and drops non-canonical contigs before buffering when `canonical_only=True`.
+- Auto-detects 1-based vs 0-based coordinates (`coordinate_base="auto"`),
+  shifting 1-based Bismark `.cov` rows by `-1` onto the 0-based store.
+- Runs Numba `@njit` kernels (`_convert_kernels.py`) for FASTA strand
+  inference and CpG-dyad merging, overlapping chromosome merging and Zstd
+  Parquet writes on background threads with decompression.
+- Across multiple uncached samples, `read_bismark()` / `read_methyldackel()` /
+  `read_combined_strand_bed()` / `read_nfcore_methylseq()` default to bounded
+  CPU-scaled auto-parallelism (`n_jobs=None` -> `min(max(1, cpu_count // 3),
+  8, n_uncached)`). Pass `n_jobs=1` for strictly sequential conversion or
+  `n_jobs=-1` for up to `cpu_count` workers.
+- Each sample is written to a staging directory and atomically promoted on
+  completion so failed writes never corrupt existing cached partitions.
 
 ## Cache Hierarchy
 
-Preprocessing steps write their results into a `.cache/` directory inside the
-store, organised by processing stage:
+Under `<analysis_root>` (`store_dir` passed to `read_*`), epykit organises
+stages under `.cache/`, sidecar resume outputs under `.epykit_results/`, and
+the pipeline manifest at the root:
 
 ```
-methylstore/
+<analysis_root>/
 ├── .cache/
-│   ├── raw/                    # Original ingested data (immutable)
+│   ├── raw/                    # Immutable ingested partitions (sample=*/chrom=*/part-0.parquet)
 │   ├── filtered/               # After ep.pp.filter_coverage()
 │   ├── normalized/             # After ep.pp.normalize_coverage()
-│   └── dmc/
-│       ├── lr/                 # DMC results for test="lr"
-│       │   ├── chrom=chr1.parquet
-│       │   ├── chrom=chr2.parquet
-│       │   └── ...
-│       └── glm/                # DMC results for test="glm"
-│           └── ...
-├── sample=tumor_1/
-│   └── ...
-└── .epykit_manifest.json
+│   ├── smoothed/               # Sidecar beta_smooth partitions from ep.pp.smooth()
+│   ├── regions/                # Region-aggregated store from ep.pp.aggregate_regions()
+│   ├── dmc/
+│   │   ├── lr/                 # DMCStore for test="lr" (chrom=*.parquet + manifest)
+│   │   ├── lr_smooth/          # DMCStore for test="lr", smoothing=True
+│   │   └── glm/                # DMCStore for test="glm"
+│   └── regional_gls/           # Cached complete candidate tables & metadata for regional_gls
+├── .epykit_results/            # Resumable sidecar parquets (tl.dmc(..., resumable=True))
+├── results/                    # Default auto-emitted TSVs & md.save() targets
+└── .epykit_manifest.json       # Top-level checkpoint/resume manifest
 ```
 
-Each stage writes a complete set of partitions. The `MethylData.store` path
-always points to the current active stage. Moving backward (e.g., re-running
-filtering with different parameters) overwrites the downstream cache.
+`md.store` always points to the active count stage (starting at
+`<analysis_root>/.cache/raw`, moving to `.cache/filtered`, `.cache/normalized`,
+or `.cache/regions`).
 
-## DMCStore
+## `DMCStore`
 
-`ep.DMCStore` is a persistent per-chromosome DMC result store. Instead of
-holding all chromosomes in a single DataFrame, it writes one parquet file per
-chromosome and tracks them through a manifest.
+`ep.DMCStore` is an immutable handle to a persistent per-chromosome DMC result
+directory:
 
 ```
 .cache/dmc/lr/
 ├── chrom=chr1.parquet
 ├── chrom=chr2.parquet
 ├── ...
-├── chrom=chrX.parquet
 └── .epykit_dmc_manifest.json
 ```
 
-The manifest (`.epykit_dmc_manifest.json`) records:
+The manifest (`.epykit_dmc_manifest.json`) records `test`, `chroms` (`name` and
+`n_sites` in submission order), `total_sites`, `input_sig` (SHA-256 of store,
+samples, chromosomes, and parameters), `bh_qvalues_applied`, `bh_qvalue_col`,
+`bh_method`, `epykit_version`, and `completed_at`.
 
-- `test`: the engine name
-- `chroms`: one entry per chromosome with `name` and `n_sites`, in submission order
-- `total_sites`
-- `input_sig`: SHA-256 of the inputs that affect the result (store path, sample lists, test, parameters). A rerun with the same signature reuses the store instead of recomputing.
-- `bh_qvalues_applied`, `bh_qvalue_col`, `bh_method`: set once `apply_multiple_testing_correction` has written q-values back into the per-chromosome files
-- `epykit_version`, `completed_at`
-
-### Key Methods and Properties
+### `DMCStore` API
 
 | Member | Description |
 |--------|-------------|
-| `path` | Root directory of the DMCStore |
-| `manifest` | Parsed manifest dict |
-| `chroms()` | Chromosome names in manifest order |
-| `total_sites`, `bh_applied` | Row count across all chromosomes; whether q-values have been written back |
-| `iter_chroms(columns=None)` | Yield `(chrom, DataFrame)` pairs one chromosome at a time (streaming) |
-| `read_chrom(chrom)`, `scan_chrom(chrom)` | Eager read or lazy scan of one chromosome |
-| `update_chrom(chrom, df)` | Atomically rewrite one chromosome file (used by BH correction) |
-| `to_dataframe()` | Concatenate all chromosomes into a single Polars DataFrame (whole-genome eager load; use sparingly) |
+| `DMCStore.open(path)` | Classmethod to open an existing populated DMC store directory from its manifest |
+| `path`, `test` | Root `Path` of the store and test name (`"lr"`, `"glm"`, ...) |
+| `manifest` | Shallow copy of the parsed manifest dict |
+| `chroms()` | List of chromosome names in manifest order |
+| `total_sites`, `len(store)` | Total number of CpG rows across all chromosomes |
+| `bh_applied` | Whether multiple-testing q-values have been written back to the store |
+| `iter_chroms(columns=None)` | Yield `(chrom, pl.DataFrame)` pairs one chromosome at a time |
+| `read_chrom(chrom, columns=None)` | Eagerly read one chromosome's Parquet file |
+| `scan_chrom(chrom)` | Return a Polars `LazyFrame` for one chromosome |
+| `update_chrom(chrom, df)` | Atomically rewrite one chromosome Parquet (used by FDR write-back) |
+| `write_manifest(payload)` / `mark_bh_applied(...)` | Atomically persist manifest updates |
+| `to_dataframe(columns=None, preserve_enum_dtypes=False)` | Concatenate all chromosomes into one in-memory DataFrame |
+| `cleanup()` | Recursively delete the store directory (used for temporary permutation stores) |
 
-### Why DMCStore Exists
+### Streaming Memory Contract (`materialize=False` and FDR Correction)
 
-The per-chromosome layout enables two operations at O(largest chromosome) memory
-instead of O(genome):
-
-1. **Streaming BH correction** -- `epykit.dmc.apply_multiple_testing_correction()` can
-   scan all chromosome files in a first pass to count total tests, then apply
-   BH in a second streaming pass without holding the full result in memory.
-
-2. **DMR calling** -- `ep.call_dmr_chain_merge()` processes one chromosome at a
-   time. It never needs more than one chromosome's DMC results in memory.
+1. **Per-chromosome DMC compute**: runs one chromosome at a time and writes
+   `chrom=<name>.parquet` directly to disk.
+2. **Genome-global FDR correction**: multiple testing is inherently
+   genome-global. `apply_multiple_testing_correction(dmc_store, ...)` reads
+   only the `pvalue` column across chromosomes into a single 1D `float64`
+   NumPy array (~176 MB at 22M CpGs; ~0.8--1.2 GB transient peak during
+   `statsmodels.multipletests` argsort and temporaries), then streams the
+   computed `qvalue` and `reject` columns back one chromosome at a time via
+   `update_chrom()` without ever holding a full-genome DataFrame.
+3. **Optional materialisation**: by default `ep.tl.dmc(md)` calls
+   `store.to_dataframe()` so `md.varm["dmc_<test>"]` is immediately ready
+   (~700 MB at 22M CpGs). Passing `materialize=False` skips that step and
+   keeps only the on-disk `DMCStore` handle (`md.dmc_store`), which
+   `ep.tl.dmr(method="chain_merge")` and `sliding_window` stream directly
+   chromosome-by-chromosome.
 
 ## Manifests
 
-Two manifest layers live next to the data. Both are written through the
-helpers in `_cache.py`.
+Two manifest layers live alongside the data (`src/epykit/_cache.py`):
 
-**Per-sample, per-step manifests** (`.epykit_raw_manifest.json`,
-`.epykit_filter_manifest.json`, `.epykit_normalize_manifest.json` inside each
-`sample=<id>/` directory) fingerprint the upstream input and the step
-parameters. `read_bismark`, `pp.filter_coverage` and `pp.normalize_coverage`
-skip a sample whose manifest already matches.
-
-**The pipeline manifest** (`.epykit_manifest.json` at the analysis root)
-records completed stages for the checkpoint/resume API:
-
-```json
-{
-  "epykit_version": "1.2.0",
-  "stages": [
-    {
-      "name": "dmc_lr",
-      "params": {"test": "lr", "unite": true, "dispersion": "eb"},
-      "input_sig": "<sha256 of the store fingerprint, sample lists and parameters>",
-      "output_path": ".epykit_results/dmc_lr.parquet",
-      "completed_at": "2026-06-09T12:00:00Z",
-      "extra": {"n_sites": 21873452}
-    }
-  ]
-}
-```
-
-`ep.tl.dmc(md, resumable=True)` hashes its inputs, looks for a stage with the
-same name and `input_sig`, and loads the sidecar Parquet instead of
-recomputing. `MethylData.completed_stages` lists the recorded stages and
-`MethylData.resume_from(stage)` re-hydrates one. Without `resumable=True` the
-pipeline manifest is neither read nor written.
-
-## Design Principles
-
-1. **Never load the whole genome.** Every function in epykit processes data one
-   chromosome at a time. The methylstore layout makes this the natural access
-   pattern.
-
-2. **Predicate pushdown for queries.** `ep.query.*` functions push filters
-   (chromosome, position range, strand) into the Parquet reader so only
-   matching row groups are read from disk.
-
-3. **Partition pruning.** Hive partitioning on `sample=` and `chrom=` means
-   that reading one sample's chromosome never touches another sample's files.
-
-4. **Immutable raw data.** The `raw/` cache preserves the original ingested
-   data. Preprocessing steps write new partitions rather than modifying
-   existing ones.
-
-5. **Deterministic fingerprinting.** Cache keys are derived from the store
-   path, sample lists, parameters, and chromosomes. Changing any input
-   invalidates downstream caches automatically.
+1. **Per-sample, per-step manifests** (`.epykit_raw_manifest.json`,
+   `.epykit_filter_manifest.json`, `.epykit_normalize_manifest.json` inside
+   each `sample=<id>/` directory): fingerprint the upstream input, format,
+   `coordinate_base`, `canonical_only`, `merge_strands`, and step parameters so
+   unchanged samples are reused automatically (raw manifest version `2` since
+   the 1-based Bismark coordinate fix).
+2. **Pipeline checkpoint manifest** (`.epykit_manifest.json` at
+   `<analysis_root>`): read and written when `resumable=True` is passed to
+   `ep.tl.dmc()`, recording stage name, parameters, `input_sig`, and sidecar
+   path under `.epykit_results/`. Inspected via `md.completed_stages` and
+   restored via `md.resume_from(stage)`.
