@@ -4,8 +4,8 @@
 
 <p align="center">
   <strong>A Python-native WGBS methylation analysis pipeline.</strong><br>
-  Bismark / MethylDackel coverage files → DMC → DMR → annotation → shareable HTML reports,<br>
-  over a partitioned-Parquet methylstore with lazy I/O.
+  Bismark / MethylDackel / combined-strand BED → DMC → DMR → annotation → shareable HTML reports,<br>
+  over a streaming, chromosome-partitioned Parquet methylstore.
 </p>
 
 <p align="center">
@@ -22,24 +22,38 @@
 
 ---
 
-**Fast, memory-efficient whole-genome bisulfite sequencing (WGBS) methylation analysis in Python.**
+**Fast, laptop-friendly whole-genome bisulfite sequencing (WGBS) methylation analysis in Python.**
 
-Analyze Bismark or MethylDackel coverage files with speed and a light memory footprint. epykit processes partitioned Parquet data chromosome by chromosome, so large WGBS studies stay manageable. Get differential methylation results, genomic annotations, plots, and shareable reports in one Python workflow.
+Analyze full human WGBS cohorts—from raw `.cov.gz` files to 23M+ CpG differential tests, spatially calibrated DMRs, gene/CpG-island annotations, publication figures, and interactive HTML reports—in minutes and under 6 GB RAM.
 
-[Documentation](https://d-ert.github.io/epykit/) · [Changelog](CHANGELOG.md) · [License](LICENSE)
+## Highlights
 
-## What you can do
+- **Streaming Parquet ingestion** — chromosome-by-chromosome Polars batch streaming, Numba-accelerated CpG dyad merging, bounded auto-parallel multi-sample conversion (`n_jobs`), and per-sample cache manifests.
+- **Zero-index random access** — Hive-partitioned Parquet (`sample=*/chrom=*`) with row-group statistics enables millisecond locus queries (`ep.query.*`) without tabix indexes.
+- **Statistically grounded DMC & DMR engines** — quasi-binomial LR with Smyth empirical-Bayes dispersion moderation (`lr`), covariate/multi-group IRLS `glm` via patsy formulas, and `regional_gls` (default DMR caller with analytical donor-REML spatial covariance and balanced permutation FDR).
+- **24 built-in plots & HTML reports** — volcano, MA, Manhattan, PCA, UMAP, karyogram, TSS/gene-body metaplots, DMR summaries, a mosaic `figure_grid` composer, and self-contained MultiQC-style HTML reports.
+- **Python API + CLI** — Scanpy-style namespaces (`ep.pp.*`, `ep.tl.*`, `ep.pl.*`, `ep.query.*`) alongside the `epykit` command-line tool.
 
-- Import and quality-check WGBS samples.
-- Filter and normalize coverage, then find differentially methylated CpGs (DMCs) and regions (DMRs).
-- Add gene and CpG-island context to results.
-- Explore results with plots or create a shareable interactive HTML report.
-- Use the Python API or the `epykit` command-line tool.
+## Performance Benchmark
 
+End-to-end run on **GSE263850** (6 human hg38 WGBS samples, 3 vs 3, **1.01 GB** compressed `.cov.gz` / **~5.0 GB** uncompressed, **142.9M** CpG records, `canonical_only=True`) on an **Apple Silicon laptop (10 CPU cores, 16 GB RAM)**, with peak RSS sampled every 50 ms:
+
+| Stage | Wall Time | Peak RAM (RSS) | Effective CPU | Output |
+|---|---:|---:|---:|---|
+| `ep.read_bismark()` *(6 samples, auto `n_jobs`)* | **5.6 s** | 2.10 GB | 8.8 / 10 cores | 142.9M CpG rows → Parquet |
+| `ep.read_bismark()` *(cached rerun)* | **0.02 s** | — | — | Instant manifest reuse |
+| `ep.pp.filter_coverage(md, lo_count=10)` | **7.2 s** | 1.42 GB | 3.4 / 10 cores | Per-sample `≥10×`, `≤99.9%` |
+| `ep.tl.qc(md)` | **0.8 s** | 1.62 GB | 5.0 / 10 cores | Global β, coverage, outlier QC |
+| `ep.tl.dmc(md)` *(`test="lr"`, default)* | **3m 04s** | 4.49 GB | 1.2 / 10 cores | 23.56M CpGs tested (206,151 `q < 0.05`) |
+| `ep.tl.dmr(md)` *(`regional_gls`, 20 perms)* | **2m 51s** | 5.63 GB* | 3.6 / 10 cores | 185,216 candidates → 1,218 DMRs |
+| `ep.query.query_region()` *(50 kb locus)* | **13.5 ms** | — | — | 4,207 rows across 6 samples |
+| **Total end-to-end (raw `.cov.gz` → DMCs + DMRs)** | **6m 08s** | **5.63 GB** | — | Complete 6-sample hg38 study |
+
+*\*Peak RAM during `tl.dmr` includes the already-materialized 23.56M-row `md.dmc` table retained in memory in the same session. Because `regional_gls` reads directly from `md.store` (no prior `tl.dmc` required), a DMR-only workflow completes from raw `.cov.gz` in ~3 minutes with lower memory, and `ep.tl.dmc(md, materialize=False)` keeps DMC results streamed on disk.*
 
 ## Install
 
-Requires Python 3.10 or newer. With [uv](https://docs.astral.sh/uv/), install the core package:
+Requires Python 3.10 or newer. With [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv pip install -e .
@@ -51,13 +65,13 @@ To include optional features (interactive HTML reports, BigWig export, Dask dist
 uv pip install -e ".[all]"
 ```
 
-Or use pip instead of uv:
+Or with `pip`:
 
 ```bash
 pip install -e .
 ```
 
-For a source checkout, clone the repository first. See the [installation guide](https://d-ert.github.io/epykit/getting-started/installation/) for optional extras, Ray support, and platform notes.
+See the [installation guide](https://d-ert.github.io/epykit/getting-started/installation/) for individual extras (`report`, `export`, `distributed`, `ray`, `qc`, `parallel`) and HPC/container notes.
 
 ## Quick start
 
@@ -71,7 +85,7 @@ case_1,case,data/case_1.bismark.cov.gz
 case_2,case,data/case_2.bismark.cov.gz
 ```
 
-Then run a basic analysis in Python:
+Run a complete analysis in Python:
 
 ```python
 import epykit as ep
@@ -82,29 +96,32 @@ md = ep.read_bismark(
     control_group="control",
     assembly="hg38",
     store_dir="methyl_store",
+    canonical_only=True,
 )
 
 ep.pp.filter_coverage(md, lo_count=10)
 ep.tl.qc(md)
 ep.tl.dmc(md)
 ep.tl.dmr(md)
+ep.tl.annotate(md, gtf="gencode.v44.annotation.gtf.gz")
 
 md.save("methyl_store/results/analysis")
 md.report("methylation_report.html")
 ```
 
-The analyses write tab-separated result files into `methyl_store/results/` by default. Add annotation with `ep.tl.annotate(...)`, or make plots with functions such as `ep.pl.volcano(md)` and `ep.pl.pca(md)`.
+Results are auto-emitted as TSV files under `methyl_store/results/` by default. Explore results with `ep.pl.volcano(md)`, `ep.pl.pca(md)`, `ep.pl.dmr_heatmap(md)`, or query specific loci directly with `ep.query.query_region(md.store, "chr7", 140_450_000, 140_500_000)`.
 
 ## Command line
 
-The `epykit` command provides the same core workflow for scripts and shell use:
+The `epykit` CLI mirrors the core workflow for shell scripts and HPC pipelines:
 
 ```bash
 epykit --help
 epykit convert --help
+epykit dmr --help
 ```
 
-Available commands include conversion, filtering, DMC/DMR analysis, annotation, QC, reporting, and export. Run `epykit <command> --help` for options.
+Available subcommands: `convert`, `filter`, `summary`, `dmc`, `dmr`, `annotate`, `qc-report`, `smooth`, `report`, `aggregate-regions`, and `export`.
 
 ## Learn more
 
