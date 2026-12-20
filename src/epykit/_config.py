@@ -61,6 +61,45 @@ def set_tmp_dir(path: str | Path | None) -> str:
     return s
 
 
+def _is_writable_dir(path: Path) -> bool:
+    """Return True if *path* (or its nearest existing ancestor) is writable."""
+    cur = path
+    while not cur.exists():
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+    return cur.is_dir() and os.access(cur, os.W_OK | os.X_OK)
+
+
+def _ensure_numba_cache_dir() -> None:
+    """Redirect ``NUMBA_CACHE_DIR`` to a writable tempdir on read-only HPCs.
+
+    Numba's ``@njit(cache=True)`` writes compiled caches next to the source
+    file (``__pycache__``) or under the user's cache directory (``~/.cache``).
+    In locked-down HPC containers (Singularity/Apptainer/SLURM) where both
+    ``site-packages`` and ``$HOME`` are read-only, importing any module with
+    ``@njit(cache=True)`` raises ``RuntimeError: cannot cache function``.
+
+    When ``NUMBA_CACHE_DIR`` is not explicitly set and neither the package
+    directory nor the standard user cache directory is writable, point
+    ``NUMBA_CACHE_DIR`` at a subdirectory of :func:`tempfile.gettempdir`
+    (respecting ``$TMPDIR`` / ``$SLURM_TMPDIR``) before Numba initializes.
+    """
+    if os.environ.get("NUMBA_CACHE_DIR"):
+        return
+    pkg_dir = Path(__file__).resolve().parent
+    if _is_writable_dir(pkg_dir / "__pycache__"):
+        return
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    user_cache = Path(xdg) if xdg else Path.home() / ".cache"
+    if _is_writable_dir(user_cache):
+        return
+    tmp_root = Path(tempfile.gettempdir())
+    if _is_writable_dir(tmp_root):
+        os.environ["NUMBA_CACHE_DIR"] = str(tmp_root / "epykit_numba_cache")
+
+
 def get_tmp_dir() -> str:
     """Return the directory currently used for epykit's transient files."""
     return tempfile.tempdir or tempfile.gettempdir()

@@ -23,6 +23,7 @@ def _cmd_convert(args: argparse.Namespace):
         reference_fasta=args.reference_fasta,
         merge_strands=merge_strands,  # CLI flag is --merge-cpg; param is merge_strands
         format=args.format,
+        coordinate_base=getattr(args, "coordinate_base", "auto"),
         canonical_only=getattr(args, "canonical_only", False),
     )
 
@@ -89,6 +90,15 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
         dest="merge_cpg",
         action="store_false",
         help="Disable CpG-dyad merging; keep per-strand records.",
+    )
+    p_conv.add_argument(
+        "--coordinate-base",
+        choices=["auto", "one_based", "zero_based"],
+        default="auto",
+        help=(
+            "Input coordinate convention. 'auto' (default) inspects start/end "
+            "and shifts 1-based Bismark .cov by -1 so pos is always 0-based."
+        ),
     )
     p_conv.add_argument(
         "--canonical-only",

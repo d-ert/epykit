@@ -2,15 +2,128 @@ from __future__ import annotations
 
 import csv
 import logging
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import polars as pl
 
 from ._cache import count_store_rows as _count_store_rows
-from .convert import ensure_converted_sample
+from ._cache import sample_dir as _sample_dir
+from ._convert_kernels import _warmup_kernels
+from .convert import _can_reuse_sample, ensure_converted_sample
 from .methyldata import MethylData
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_ROW_GROUP_SIZE = 1_000_000
+_AUTO_MAX_SAMPLE_JOBS = 8
+
+
+def _resolve_n_jobs(n_jobs: int | None, n_tasks: int) -> int:
+    """Resolve sample-level concurrency.
+
+    * ``None`` (default): bounded CPU-scaled auto-parallelism
+      ``min(max(1, cpu_count // 3), 8, n_tasks)``.
+    * ``-1``: up to ``min(cpu_count, n_tasks)``.
+    * ``>= 1``: explicit cap ``min(n_jobs, n_tasks)``.
+    """
+    if n_jobs is not None and n_jobs != -1 and n_jobs < 1:
+        raise ValueError(f"n_jobs must be None, -1, or >= 1; got {n_jobs!r}")
+    if n_tasks <= 1:
+        return 1
+    cpus = os.cpu_count() or 1
+    if n_jobs is None:
+        return min(max(1, cpus // 3), _AUTO_MAX_SAMPLE_JOBS, n_tasks)
+    if n_jobs == -1:
+        return min(cpus, n_tasks)
+    return min(int(n_jobs), n_tasks)
+
+
+def _convert_samples_batch(
+    files: list[tuple[str, str]],
+    cache_store_dir: str,
+    *,
+    context: str,
+    reference_fasta: str | None,
+    source_format: str,
+    coordinate_base: str,
+    canonical_only: bool,
+    merge_strands: bool,
+    n_jobs: int | None,
+) -> None:
+    """Convert a batch of samples into ``cache_store_dir`` with bounded parallelism."""
+    store_root = Path(cache_store_dir)
+    store_root.mkdir(parents=True, exist_ok=True)
+
+    # Identify uncached samples up front so cached runs never spin up a pool
+    # or warm up Numba kernels unnecessarily.
+    uncached_indices: list[int] = []
+    for idx, (path, sample_id) in enumerate(files):
+        sample_path = _sample_dir(store_root, sample_id)
+        if not _can_reuse_sample(
+            Path(path),
+            sample_path,
+            _DEFAULT_ROW_GROUP_SIZE,
+            format=source_format,
+            coordinate_base=coordinate_base,
+            canonical_only=canonical_only,
+            merge_strands=merge_strands,
+        ):
+            uncached_indices.append(idx)
+
+    # Guard against duplicate sample_ids racing on the same output directory.
+    sample_ids = [sid for _, sid in files]
+    has_duplicate_ids = len(sample_ids) != len(set(sample_ids))
+    effective_jobs = (
+        1 if has_duplicate_ids else _resolve_n_jobs(n_jobs, len(uncached_indices))
+    )
+
+    converted_flags: dict[int, bool] = {idx: False for idx in range(len(files))}
+
+    if effective_jobs <= 1:
+        for idx in uncached_indices:
+            path, sample_id = files[idx]
+            converted_flags[idx] = ensure_converted_sample(
+                path,
+                sample_id,
+                cache_store_dir,
+                context=context,
+                reference_fasta=reference_fasta,
+                format=source_format,
+                coordinate_base=coordinate_base,
+                canonical_only=canonical_only,
+                merge_strands=merge_strands,
+                _write_workers=2,
+            )
+    else:
+        _warmup_kernels()
+
+        def _convert_one(idx: int) -> tuple[int, bool]:
+            path, sample_id = files[idx]
+            converted = ensure_converted_sample(
+                path,
+                sample_id,
+                cache_store_dir,
+                context=context,
+                reference_fasta=reference_fasta,
+                format=source_format,
+                coordinate_base=coordinate_base,
+                canonical_only=canonical_only,
+                merge_strands=merge_strands,
+                _write_workers=1,
+            )
+            return idx, converted
+
+        with ThreadPoolExecutor(max_workers=effective_jobs) as pool:
+            futures = [pool.submit(_convert_one, idx) for idx in uncached_indices]
+            for fut in futures:
+                idx, converted = fut.result()
+                converted_flags[idx] = converted
+
+    for idx, (_, sample_id) in enumerate(files):
+        status = "converted" if converted_flags[idx] else "cached"
+        logger.info("  %s: %s", sample_id, status)
 
 
 def _epykit_version() -> str:
@@ -96,6 +209,8 @@ def _read_methylation_samplesheet(
     reference_fasta: str | None,
     coordinate_base: str = "auto",
     canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
 ) -> MethylData:
     """Backend shared by ``read_bismark`` and ``read_methyldackel``."""
     obs_rows, files = _build_obs_from_samplesheet(
@@ -107,20 +222,17 @@ def _read_methylation_samplesheet(
 
     analysis_root = Path(store_dir)
     cache_store_dir = str(analysis_root / ".cache" / "raw")
-    Path(cache_store_dir).mkdir(parents=True, exist_ok=True)
-    for path, sample_id in files:
-        converted = ensure_converted_sample(
-            path,
-            sample_id,
-            cache_store_dir,
-            context=context,
-            reference_fasta=reference_fasta,
-            format=source_format,
-            coordinate_base=coordinate_base,
-            canonical_only=canonical_only,
-        )
-        status = "converted" if converted else "cached"
-        logger.info("  %s: %s", sample_id, status)
+    _convert_samples_batch(
+        files,
+        cache_store_dir,
+        context=context,
+        reference_fasta=reference_fasta,
+        source_format=source_format,
+        coordinate_base=coordinate_base,
+        canonical_only=canonical_only,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
+    )
 
     n_sites_raw = _count_store_rows(cache_store_dir)
     uns: dict = {
@@ -155,6 +267,8 @@ def read_bismark(
     groups: list[str] | None = None,
     coordinate_base: str = "auto",
     canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
 ) -> MethylData:
     """Read a samplesheet of Bismark ``.cov[.gz]`` files into a MethylData.
 
@@ -195,6 +309,15 @@ def read_bismark(
         time, so unplaced / alt contigs never reach the store. The setting
         is part of the per-sample conversion cache: changing it rebuilds
         the sample. Not a species-aware check; see :mod:`epykit._chroms`.
+    merge_strands : bool, default True
+        If True, merge symmetric CpG dyads (+/- strand) into a single site.
+        Recorded in the per-sample conversion manifest so toggling rebuilds
+        the sample cleanly.
+    n_jobs : int or None, default None
+        Number of samples to convert concurrently via threads. ``None`` uses
+        bounded CPU-scaled auto-parallelism
+        ``min(max(1, cpu_count // 3), 8, n_uncached)``; pass ``1`` for
+        strictly sequential conversion or ``-1`` to use up to ``cpu_count``.
     """
     return _read_methylation_samplesheet(
         samplesheet,
@@ -209,6 +332,8 @@ def read_bismark(
         context=context,
         reference_fasta=reference_fasta,
         coordinate_base=coordinate_base,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
     )
 
 
@@ -223,6 +348,8 @@ def read_methyldackel(
     groups: list[str] | None = None,
     coordinate_base: str = "auto",
     canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
 ) -> MethylData:
     """Read a samplesheet of MethylDackel ``.bedGraph[.gz]`` files into a
     MethylData.
@@ -248,6 +375,8 @@ def read_methyldackel(
         context=context,
         reference_fasta=reference_fasta,
         coordinate_base=coordinate_base,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
     )
 
 
@@ -261,6 +390,8 @@ def read_combined_strand_bed(
     reference_fasta: str | None = None,
     groups: list[str] | None = None,
     canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
 ) -> MethylData:
     """Read a samplesheet of 12-column strand-collapsed methylation BEDs.
 
@@ -298,6 +429,8 @@ def read_combined_strand_bed(
         store_dir=store_dir,
         context=context,
         reference_fasta=reference_fasta,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
     )
 
 
@@ -334,6 +467,11 @@ def read_nfcore_methylseq(
     store_dir: str = "methyl_store",
     context: str = "CpG",
     samplesheet_name: str = "samplesheet.csv",
+    reference_fasta: str | None = None,
+    coordinate_base: str = "auto",
+    canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
 ) -> MethylData:
     """Load methylation data directly from an nf-core/methylseq run directory."""
     run = Path(run_dir).resolve()
@@ -364,11 +502,11 @@ def read_nfcore_methylseq(
         raise ValueError("nf-core samplesheet requires at least 'sample_id' and 'group' columns")
 
     obs_rows: list[dict] = []
+    files: list[tuple[str, str]] = []
     # Organize stores under a .cache subdirectory for a cleaner output layout
     analysis_root = Path(store_dir)
     cache_store_dir = str(analysis_root / ".cache" / "raw")
 
-    Path(cache_store_dir).mkdir(parents=True, exist_ok=True)
     for row in rows:
         group = row["group"]
         if group not in (treatment_group, control_group):
@@ -392,15 +530,27 @@ def read_nfcore_methylseq(
             if key not in {"sample_id", "group"}:
                 obs_row[key] = value
         obs_rows.append(obs_row)
+        files.append((cov_path, sample_id))
 
         logger.info("  %s (%s) <- %s", sample_id, group, cov_path)
-        ensure_converted_sample(cov_path, sample_id, cache_store_dir, context=context)
 
     if not obs_rows:
         raise ValueError(
             "No samples matched treatment/control groups from nf-core samplesheet. "
             f"treatment_group={treatment_group}, control_group={control_group}"
         )
+
+    _convert_samples_batch(
+        files,
+        cache_store_dir,
+        context=context,
+        reference_fasta=reference_fasta,
+        source_format="bismark",
+        coordinate_base=coordinate_base,
+        canonical_only=canonical_only,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
+    )
 
     n_sites_raw = _count_store_rows(cache_store_dir)
     uns = {

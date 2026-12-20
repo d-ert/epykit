@@ -18,6 +18,13 @@ lands on the same 0-based ``pos``. Pass ``coordinate_base="one_based"`` or
 Strand: not present in Bismark merged .cov files. When ``reference_fasta``
 is provided, strand is inferred from the reference base; without a
 reference it defaults to ``*``.
+
+Streaming architecture: ``convert_sample`` projects only the 4 required input
+columns, streams batches via Polars ``collect_batches`` (falling back to a
+single ``collect`` on Polars <1.34), detects contiguous chromosome runs via
+``chrom.rle()``, filters non-canonical contigs before buffering when
+``canonical_only=True``, and overlaps chromosome merging (Numba ``@njit``) +
+Zstd Parquet writing on background threads with decompression.
 """
 
 from __future__ import annotations
@@ -25,13 +32,25 @@ from __future__ import annotations
 import logging
 import shutil
 import tempfile
+import threading
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import polars as pl
 
 from . import _cache
-from ._chroms import filter_canonical_logged
+from ._chroms import filter_canonical_logged, is_canonical_chrom
+from ._convert_kernels import (
+    _check_sorted_and_merge_needed,
+    _collapse_and_pair_sorted_cpgs,
+    _infer_strand_from_seq,
+    _merge_strand_labeled_cpgs,
+    _warmup_kernels,
+)
 
 RAW_MANIFEST_NAME = ".epykit_raw_manifest.json"
 
@@ -69,7 +88,7 @@ _FORMAT_SKIP_ROWS: dict[str, int] = {
 
 
 # Wider schema for the 12-col combined-strand BED. We read the full 12
-# columns then project to the canonical 6-col Bismark-equivalent layout.
+# columns then project to the canonical 4-col streaming layout.
 _COMBINED_BED_COLUMNS = [
     "chrom",
     "start",
@@ -99,6 +118,22 @@ _COMBINED_BED_SCHEMA: dict[str, type[pl.DataType]] = {
     "methyl_percent": pl.Float32,
 }
 
+_STRAND_U8_TO_UTF8: dict[int, str] = {
+    ord("+"): "+",
+    ord("-"): "-",
+    ord("*"): "*",
+}
+
+_STRAND_UTF8_TO_U8: dict[str, int] = {
+    "+": ord("+"),
+    "-": ord("-"),
+    "*": ord("*"),
+}
+
+# Soft row ceiling for deferred buffers on adversarial interleaved files
+# before spilling to staged Parquet and re-merging on reappearance.
+_DEFERRED_ROW_LIMIT = 4_000_000
+
 
 # Manifest helpers
 
@@ -113,6 +148,7 @@ class _SampleManifest:
     coordinate_base: str = "auto"  # requested convention
     resolved_coordinate_base: str = "zero_based"  # convention actually applied
     canonical_only: bool = False  # ingestion filter that shaped the partition set
+    merge_strands: bool = True  # whether CpG dyads were merged at conversion time
 
 
 _file_signature = _cache.file_signature
@@ -138,6 +174,7 @@ def _manifest_payload(manifest: _SampleManifest) -> dict[str, object]:
         "coordinate_base": manifest.coordinate_base,
         "resolved_coordinate_base": manifest.resolved_coordinate_base,
         "canonical_only": manifest.canonical_only,
+        "merge_strands": manifest.merge_strands,
     }
 
 
@@ -148,6 +185,7 @@ def _can_reuse_sample(
     format: str = "bismark",
     coordinate_base: str = "auto",
     canonical_only: bool = False,
+    merge_strands: bool = True,
 ) -> bool:
     manifest = _load_json(_manifest_path(sample_dir))
     if not manifest:
@@ -162,6 +200,10 @@ def _can_reuse_sample(
     # different setting means a different store. A manifest written before
     # the key existed was converted unfiltered: reusable for False only.
     if bool(manifest.get("canonical_only", False)) != canonical_only:
+        return False
+    # Stores written before merge_strands was recorded in the manifest were
+    # always converted with merge_strands=True (the previous hard-coded value).
+    if bool(manifest.get("merge_strands", True)) != merge_strands:
         return False
     if manifest.get("source") != _file_signature(input_path):
         return False
@@ -195,7 +237,50 @@ def _promote_sample_dir(temp_sample_dir: Path, final_sample_dir: Path) -> None:
             shutil.rmtree(backup_dir)
 
 
-# CpG strand merging
+# Strand conversion helpers
+
+
+def _strand_u8_to_series(strand_u8: np.ndarray, name: str = "strand") -> pl.Series:
+    """Convert ASCII uint8 strand codes ('+'/'-'/'*') to a Polars Utf8 Series in Rust."""
+    return pl.Series(name, strand_u8, dtype=pl.UInt8).replace_strict(
+        _STRAND_U8_TO_UTF8, return_dtype=pl.Utf8
+    )
+
+
+def _strand_series_to_u8(series: pl.Series) -> np.ndarray:
+    """Convert a Polars Utf8 strand Series to ASCII uint8 codes in Rust."""
+    return (
+        series.replace_strict(_STRAND_UTF8_TO_U8, default=ord("*"), return_dtype=pl.UInt8)
+        .to_numpy()
+    )
+
+
+def _open_fasta(reference_fasta: str) -> Any:
+    """Lazily import pyfaidx and open an indexed FASTA."""
+    try:
+        from pyfaidx import Fasta
+    except ImportError as exc:
+        raise ImportError(
+            "pyfaidx is required for strand inference. Install it with: pip install pyfaidx"
+        ) from exc
+    return Fasta(reference_fasta, as_raw=True)
+
+
+def _read_chrom_seq_u8(fasta: Any, chrom: str, lock: threading.Lock | None = None) -> np.ndarray:
+    """Read a chromosome sequence from pyfaidx as a 1D uint8 ASCII buffer."""
+    try:
+        if lock is not None:
+            with lock:
+                seq_obj = fasta[chrom][:]
+        else:
+            seq_obj = fasta[chrom][:]
+    except (KeyError, IndexError):
+        return np.empty(0, dtype=np.uint8)
+    seq_bytes = seq_obj.encode("ascii") if isinstance(seq_obj, str) else bytes(seq_obj)
+    return np.frombuffer(seq_bytes, dtype=np.uint8)
+
+
+# CpG strand merging (direct DataFrame helpers, kept fast for direct callers)
 
 
 def _merge_cpg_pairs(df: pl.DataFrame) -> pl.DataFrame:
@@ -216,65 +301,84 @@ def _merge_cpg_pairs(df: pl.DataFrame) -> pl.DataFrame:
     If the input already has strand-merged data (e.g., from bismark2bedGraph),
     this function is a no-op.
     """
-    if "strand" not in df.columns:
-        # No strand information, return as-is
+    if df.is_empty() or "strand" not in df.columns:
         return df
 
-    # Separate + and - strands
-    plus = df.filter(pl.col("strand") == "+")
-    minus = df.filter(pl.col("strand") == "-")
-
-    if len(minus) == 0:
+    if not bool((df["strand"] == "-").any()):
         # No - strand data, already merged or only + strand present
         return df
 
-    # Shift - strand positions to + strand coordinate (N+1 -> N)
-    minus = minus.with_columns((pl.col("pos") - 1).alias("pos"))
+    _warmup_kernels()
+    per_chrom_frames: list[pl.DataFrame] = []
+    n_paired_total = 0
+    n_unpaired_plus_total = 0
+    n_unpaired_minus_total = 0
 
-    # VALIDATION: Check for proper pairing. Polars semi-join on
-    # (chrom, pos) is cheaper than materialising two Python int sets
-    # and is also correct in the (rare) multi-chrom case where the
-    # same `pos` value exists on different chromosomes -- the old
-    # set-diff conflated them.
-    total_plus_orig = len(plus)
-    total_minus_orig = len(minus)
-    key = ["chrom", "pos"]
-    n_paired = plus.join(minus, on=key, how="semi").height
-    n_unpaired_plus = total_plus_orig - n_paired
-    n_unpaired_minus = total_minus_orig - n_paired
+    for sub in df.partition_by("chrom", maintain_order=True):
+        chrom = str(sub["chrom"][0])
+        sample_val = str(sub["sample"][0])
+        context_val = str(sub["context"][0])
 
+        pos = sub["pos"].to_numpy().astype(np.int32, copy=False)
+        n_meth = sub["N_meth"].to_numpy().astype(np.int32, copy=False)
+        n_unmeth = sub["N_unmeth"].to_numpy().astype(np.int32, copy=False)
+        strand_u8 = _strand_series_to_u8(sub["strand"])
+
+        is_sorted, _ = _check_sorted_and_merge_needed(pos)
+        if not is_sorted:
+            order = np.argsort(pos, kind="stable")
+            pos = pos[order]
+            n_meth = n_meth[order]
+            n_unmeth = n_unmeth[order]
+            strand_u8 = strand_u8[order]
+
+        out_pos, out_meth, out_unmeth, n_p, n_up, n_um = _merge_strand_labeled_cpgs(
+            pos, strand_u8, n_meth, n_unmeth
+        )
+        n_paired_total += n_p
+        n_unpaired_plus_total += n_up
+        n_unpaired_minus_total += n_um
+
+        if len(out_pos) == 0:
+            continue
+        out_cov = out_meth + out_unmeth
+        n = len(out_pos)
+        per_chrom_frames.append(
+            pl.DataFrame(
+                {
+                    "chrom": pl.repeat(chrom, n, dtype=pl.Utf8, eager=True),
+                    "pos": pl.Series("pos", out_pos, dtype=pl.Int32),
+                    "strand": pl.repeat("+", n, dtype=pl.Utf8, eager=True),
+                    "context": pl.repeat(context_val, n, dtype=pl.Utf8, eager=True),
+                    "N_meth": pl.Series("N_meth", out_meth, dtype=pl.Int32),
+                    "N_unmeth": pl.Series("N_unmeth", out_unmeth, dtype=pl.Int32),
+                    "coverage": pl.Series("coverage", out_cov, dtype=pl.Int32),
+                    "sample": pl.repeat(sample_val, n, dtype=pl.Utf8, eager=True),
+                }
+            )
+        )
+
+    _log_strand_pairing_warning(n_paired_total, n_unpaired_plus_total, n_unpaired_minus_total)
+
+    if not per_chrom_frames:
+        return df.head(0)
+    return pl.concat(per_chrom_frames)
+
+
+def _log_strand_pairing_warning(
+    n_paired: int, n_unpaired_plus: int, n_unpaired_minus: int
+) -> None:
     if n_unpaired_plus or n_unpaired_minus:
-        import logging
-
-        logger = logging.getLogger(__name__)
+        total_plus = n_paired + n_unpaired_plus
+        total_minus = n_paired + n_unpaired_minus
         logger.warning(
             f"CpG strand pairing incomplete:\n"
             f"  Paired sites: {n_paired:,}\n"
-            f"  Unpaired + strand: {n_unpaired_plus:,}/{total_plus_orig:,}\n"
-            f"  Unpaired - strand: {n_unpaired_minus:,}/{total_minus_orig:,}\n"
+            f"  Unpaired + strand: {n_unpaired_plus:,}/{total_plus:,}\n"
+            f"  Unpaired - strand: {n_unpaired_minus:,}/{total_minus:,}\n"
             f"  Merging will sum paired sites and keep unpaired sites as-is.\n"
             f"  This may indicate incomplete bisulfite conversion or data quality issues."
         )
-
-    # Combine and merge by position
-    combined = pl.concat([plus, minus])
-
-    # Group by chrom and pos, summing methylation counts
-    merged = (
-        combined.group_by(["chrom", "pos"], maintain_order=True)
-        .agg(
-            [
-                pl.sum("N_meth").alias("N_meth"),
-                pl.sum("N_unmeth").alias("N_unmeth"),
-                pl.sum("coverage").alias("coverage"),
-                pl.first("sample").alias("sample"),
-                pl.first("context").alias("context"),
-            ]
-        )
-        .with_columns(pl.lit("+").alias("strand"))
-    )
-
-    return merged.sort("pos")
 
 
 def _merge_cpg_pairs_by_position(df: pl.DataFrame) -> pl.DataFrame:
@@ -288,124 +392,81 @@ def _merge_cpg_pairs_by_position(df: pl.DataFrame) -> pl.DataFrame:
     This function recovers the dyad structure from position alone, operating
     **per chromosome** so positions are only compared within a chromosome:
 
-    1. Sort positions.
-    2. Greedy left-to-right scan: take the lowest unconsumed position ``p``.
-       If ``p+1`` is present in the chromosome's position set, pair them and
-       consume both; otherwise emit ``p`` alone.
+    1. Sort positions (skipped if already sorted).
+    2. Collapse exact duplicate positions, then greedy left-to-right scan:
+       take the lowest unconsumed position ``p``. If ``p+1`` is present in
+       the chromosome's position set, pair them and consume both; otherwise
+       emit ``p`` alone.
     3. For a merged pair: sum ``N_meth``, ``N_unmeth``, ``coverage``; keep the
        lower position as the site coordinate; set ``strand='*'`` (genuinely
        unknown without a reference).
 
     This is **heuristic** — a leading unpaired - strand site (where the +
-    strand row is absent or zero-coverage) can cause a mis-pair.  A one-time
+    strand row is absent or zero-coverage) can cause a mis-pair. A one-time
     warning advises users to pass ``reference_fasta=`` for guaranteed accuracy.
-
-    Parameters
-    ----------
-    df : pl.DataFrame
-        Full-genome frame with columns
-        ``["chrom","pos","strand","context","N_meth","N_unmeth","coverage","sample"]``.
-        All rows should carry ``strand='*'`` (the no-reference path).
-
-    Returns
-    -------
-    pl.DataFrame
-        Same column set and sort order (sorted by chrom then pos within each
-        chromosome partition; final frame sorted by the original chrom order
-        then pos).
     """
     if df.is_empty():
         return df
 
-    import numpy as np
-
-    # Preserve original chromosome order (np.unique sorts lexicographically).
-    chrom_col = df["chrom"].to_numpy()
-    _, chrom_first_idx = np.unique(chrom_col, return_index=True)
-    chrom_order = chrom_col[np.sort(chrom_first_idx)]
-
-    pos_col = df["pos"].to_numpy()
-
+    _warmup_kernels()
     n_paired_total = 0
     per_chrom_frames: list[pl.DataFrame] = []
 
-    for chrom in chrom_order:
-        # Slice out this chromosome's rows (preserving original order, then sort by pos).
-        mask = chrom_col == chrom
-        idx = np.where(mask)[0]
-        order = np.argsort(pos_col[idx], kind="stable")
-        idx = idx[order]
+    for sub in df.partition_by("chrom", maintain_order=True):
+        pos = sub["pos"].to_numpy().astype(np.int32, copy=False)
+        is_sorted, needs_merge = _check_sorted_and_merge_needed(pos)
+        if is_sorted and not needs_merge:
+            per_chrom_frames.append(
+                sub.select(
+                    [
+                        "chrom",
+                        "pos",
+                        "strand",
+                        "context",
+                        "N_meth",
+                        "N_unmeth",
+                        "coverage",
+                        "sample",
+                    ]
+                )
+            )
+            continue
 
-        positions = pos_col[idx].astype(np.int64)
-        n = len(positions)
+        chrom = str(sub["chrom"][0])
+        sample_val = str(sub["sample"][0])
+        context_val = str(sub["context"][0])
+        n_meth = sub["N_meth"].to_numpy().astype(np.int32, copy=False)
+        n_unmeth = sub["N_unmeth"].to_numpy().astype(np.int32, copy=False)
 
-        # --- Vectorized greedy run-length pairing ---
-        # Find where consecutive runs of adjacent positions start (diff != 1).
-        breaks = np.empty(n, dtype=bool)
-        breaks[0] = True
-        breaks[1:] = np.diff(positions) != 1  # True at the start of each new run
+        if not is_sorted:
+            order = np.argsort(pos, kind="stable")
+            pos = pos[order]
+            n_meth = n_meth[order]
+            n_unmeth = n_unmeth[order]
 
-        # Assign a run ID to each position (0-based).
-        run_id = np.cumsum(breaks) - 1
-
-        # Index of the first position of each run in the local array.
-        run_start = np.flatnonzero(breaks)  # global-local idx of each run's start
-
-        # Position within the run (0, 1, 2, ...) for each element.
-        local = np.arange(n) - run_start[run_id]
-
-        # Length of the run each element belongs to.
-        run_len = np.diff(np.append(run_start, n))[run_id]
-
-        # Pair-start: even-indexed within its run AND the next element exists in the run.
-        is_pair_start = (local % 2 == 0) & (local + 1 < run_len)
-
-        # Build group key: fold each pair's second element back onto its pair-start's
-        # index so that both elements share the same group key (the lower position).
-        site_idx = np.arange(n)
-        ps = np.flatnonzero(is_pair_start)
-        site_idx[ps + 1] = ps  # partner's site_idx points to the pair-start
-
-        group_pos = positions[site_idx]  # lower pos of each pair (or pos itself for singletons)
-
-        n_paired_total += int(is_pair_start.sum())
-
-        # Attach the group key to the chromosome's slice of the original DataFrame.
-        chrom_df = df[idx.tolist()]
-        chrom_df = chrom_df.with_columns(
-            pl.Series("_group_pos", group_pos.astype(np.int32), dtype=pl.Int32)
+        out_pos, out_meth, out_unmeth, n_paired = _collapse_and_pair_sorted_cpgs(
+            pos, n_meth, n_unmeth
         )
-
-        merged = (
-            chrom_df.group_by(["chrom", "_group_pos"], maintain_order=True)
-            .agg(
-                [
-                    pl.sum("N_meth").alias("N_meth"),
-                    pl.sum("N_unmeth").alias("N_unmeth"),
-                    pl.sum("coverage").alias("coverage"),
-                    pl.first("context").alias("context"),
-                    pl.first("sample").alias("sample"),
-                ]
+        n_paired_total += n_paired
+        out_cov = out_meth + out_unmeth
+        n = len(out_pos)
+        per_chrom_frames.append(
+            pl.DataFrame(
+                {
+                    "chrom": pl.repeat(chrom, n, dtype=pl.Utf8, eager=True),
+                    "pos": pl.Series("pos", out_pos, dtype=pl.Int32),
+                    "strand": pl.repeat("*", n, dtype=pl.Utf8, eager=True),
+                    "context": pl.repeat(context_val, n, dtype=pl.Utf8, eager=True),
+                    "N_meth": pl.Series("N_meth", out_meth, dtype=pl.Int32),
+                    "N_unmeth": pl.Series("N_unmeth", out_unmeth, dtype=pl.Int32),
+                    "coverage": pl.Series("coverage", out_cov, dtype=pl.Int32),
+                    "sample": pl.repeat(sample_val, n, dtype=pl.Utf8, eager=True),
+                }
             )
-            .rename({"_group_pos": "pos"})
-            .with_columns(
-                pl.lit("*").alias("strand"),
-                pl.col("pos").cast(pl.Int32),
-                pl.col("N_meth").cast(pl.Int32),
-                pl.col("N_unmeth").cast(pl.Int32),
-                pl.col("coverage").cast(pl.Int32),
-            )
-            # Restore canonical column order.
-            .select(
-                ["chrom", "pos", "strand", "context", "N_meth", "N_unmeth", "coverage", "sample"]
-            )
-            .sort("pos")
         )
-        per_chrom_frames.append(merged)
 
     result = pl.concat(per_chrom_frames)
 
-    # Only warn when at least one dyad was actually merged (no-op inputs are silent).
     if n_paired_total > 0:
         logger.warning(
             "convert: merge_strands=True but no reference_fasta given — "
@@ -438,73 +499,38 @@ def _infer_strand(df: pl.DataFrame, reference_fasta: str) -> pl.Series:
     so its forward reference base at ``pos`` is G.
 
     Requires pyfaidx:  pip install pyfaidx
-
-    Parameters
-    ----------
-    df : pl.DataFrame
-        Must contain columns: chrom (str), pos (Int32, 0-based)
-    reference_fasta : str
-        Path to indexed reference FASTA (.fai index must exist)
-
-    Returns
-    -------
-    pl.Series (Utf8)
-        "+" where the reference base at ``pos`` is C (or c),
-        "-" where it is G (complement C on the - strand),
-        "*" for anything else (non-CpG context or N base).
     """
+    if df.is_empty():
+        return pl.Series("strand", [], dtype=pl.Utf8)
+
+    _warmup_kernels()
+    fasta = _open_fasta(reference_fasta)
     try:
-        from pyfaidx import Fasta  # optional dependency
-    except ImportError as exc:
-        raise ImportError(
-            "pyfaidx is required for strand inference. Install it with: pip install pyfaidx"
-        ) from exc
+        # Fast contiguous path via chrom.rle() avoids converting chrom to Python strings
+        rle = df["chrom"].rle().struct.unnest()
+        run_vals = rle["value"].to_list()
+        run_lens = rle["len"].to_numpy()
+        pos_arr = df["pos"].to_numpy().astype(np.int32, copy=False)
+        out = np.empty(df.height, dtype=np.uint8)
 
-    import numpy as np
+        seq_cache: dict[str, np.ndarray] = {}
+        start = 0
+        for chrom, length in zip(run_vals, run_lens, strict=True):
+            end = start + int(length)
+            seq = seq_cache.get(chrom)
+            if seq is None:
+                seq = _read_chrom_seq_u8(fasta, chrom)
+                seq_cache[chrom] = seq
+            strand_u8, _ = _infer_strand_from_seq(pos_arr[start:end], seq)
+            out[start:end] = strand_u8
+            start = end
+    finally:
+        fasta.close()
 
-    fasta = Fasta(reference_fasta, as_raw=True)
-
-    # Per-chromosome vectorised lookup: load each chromosome sequence
-    # once, index by all of its 0-based `pos` coordinates in bulk via numpy.
-    # Preserves the per-row "+"/"-"/"*" mapping and the KeyError/
-    # IndexError -> "*" fallback of the original Python loop.
-    chrom_arr = df["chrom"].to_numpy()
-    pos_arr = df["pos"].to_numpy()
-    out = np.full(df.height, ord("*"), dtype=np.uint8)
-
-    C, c_lower = ord("C"), ord("c")
-    G, g_lower = ord("G"), ord("g")
-    PLUS, MINUS = ord("+"), ord("-")
-
-    for chrom in np.unique(chrom_arr):
-        try:
-            seq_obj = fasta[chrom][:]
-        except (KeyError, IndexError):
-            continue
-        # ``as_raw=True`` makes pyfaidx return either ``str`` or ``bytes``
-        # depending on version; normalise to bytes for numpy.
-        seq_bytes = seq_obj.encode("ascii") if isinstance(seq_obj, str) else bytes(seq_obj)
-        seq = np.frombuffer(seq_bytes, dtype=np.uint8)
-
-        mask = chrom_arr == chrom
-        positions = pos_arr[mask]
-        in_bounds = positions < seq.size
-        safe_pos = np.where(in_bounds, positions, 0)
-        bases = seq[safe_pos]
-        result = np.full(positions.size, ord("*"), dtype=np.uint8)
-        result[(bases == C) | (bases == c_lower)] = PLUS
-        result[(bases == G) | (bases == g_lower)] = MINUS
-        result[~in_bounds] = ord("*")
-        out[mask] = result
-
-    return pl.Series(
-        "strand",
-        [chr(b) for b in out.tolist()],
-        dtype=pl.Utf8,
-    )
+    return _strand_u8_to_series(out, name="strand")
 
 
-# Public API
+# Coordinate offset resolution
 
 
 def _resolve_coordinate_offset(
@@ -560,6 +586,195 @@ def _resolve_coordinate_offset(
     return 0, "zero_based"
 
 
+# Streaming per-chromosome processing
+
+
+@dataclass(frozen=True)
+class _ChromFlushResult:
+    n_paired: int = 0
+    n_unpaired_plus: int = 0
+    n_unpaired_minus: int = 0
+
+
+def _iter_batches(lf: pl.LazyFrame, chunk_size: int) -> Iterator[pl.DataFrame]:
+    """Yield DataFrame batches using Polars streaming when available (>=1.34)."""
+    if hasattr(lf, "collect_batches"):
+        yield from lf.collect_batches(chunk_size=chunk_size)
+    else:
+        df = lf.collect()
+        if df.height > 0:
+            yield df
+
+
+def _build_projected_lazyframe(
+    input_path: Path,
+    format: str,
+    coordinate_base: str,
+) -> tuple[pl.LazyFrame, str]:
+    """Build a 4-column projected LazyFrame ``(chrom, pos, N_meth, N_unmeth)``.
+
+    Skips unused columns (``end``, ``methyl_percent``, and the per-strand
+    triplets in ``combined_strand_bed``) so Polars never parses unused floats.
+    """
+    skip_rows = _FORMAT_SKIP_ROWS[format]
+    if format == "combined_strand_bed":
+        resolved_base = "zero_based"
+        raw_lf = pl.scan_csv(
+            str(input_path),
+            separator="\t",
+            has_header=False,
+            skip_rows=skip_rows,
+            schema=_COMBINED_BED_SCHEMA,
+            raise_if_empty=False,
+        )
+        lf = raw_lf.select(
+            [
+                pl.col("chrom"),
+                pl.col("start").alias("pos"),
+                pl.col("M").alias("N_meth"),
+                (pl.col("T") - pl.col("M")).cast(pl.Int32).alias("N_unmeth"),
+            ]
+        )
+        return lf, resolved_base
+
+    raw_lf = pl.scan_csv(
+        str(input_path),
+        separator="\t",
+        has_header=False,
+        skip_rows=skip_rows,
+        schema=_COV_SCHEMA,
+        raise_if_empty=False,
+    )
+    offset, resolved_base = _resolve_coordinate_offset(raw_lf, format, coordinate_base)
+    pos_expr = (pl.col("start") + offset).cast(pl.Int32) if offset != 0 else pl.col("start")
+    lf = raw_lf.select(
+        [
+            pl.col("chrom"),
+            pos_expr.alias("pos"),
+            pl.col("N_meth"),
+            pl.col("N_unmeth"),
+        ]
+    )
+    return lf, resolved_base
+
+
+def _flush_chrom_arrays(
+    chrom: str,
+    p_chunks: list[np.ndarray],
+    m_chunks: list[np.ndarray],
+    u_chunks: list[np.ndarray],
+    *,
+    sample_name: str,
+    context: str,
+    row_group_size: int,
+    merge_strands: bool,
+    fasta: Any | None,
+    fasta_lock: threading.Lock | None,
+    temp_sample_dir: Path,
+    prior_future: Future[_ChromFlushResult] | None,
+) -> _ChromFlushResult:
+    """Process one chromosome's accumulated arrays and write ``part-0.parquet``.
+
+    If ``prior_future`` is set (a chromosome reappeared in an interleaved
+    multi-batch file), waits for the prior write, reads back the staged
+    ``part-0.parquet``, concatenates, re-sorts/re-merges, and overwrites it.
+    """
+    part_dir = temp_sample_dir / f"chrom={chrom}"
+    part_path = part_dir / "part-0.parquet"
+    prior_strand_u8: np.ndarray | None = None
+
+    if prior_future is not None:
+        prior_future.result()
+        cols = ["pos", "strand", "N_meth", "N_unmeth"] if fasta is not None else ["pos", "N_meth", "N_unmeth"]
+        prev = pl.read_parquet(str(part_path), columns=cols)
+        p_chunks = [prev["pos"].to_numpy().astype(np.int32, copy=False), *p_chunks]
+        m_chunks = [prev["N_meth"].to_numpy().astype(np.int32, copy=False), *m_chunks]
+        u_chunks = [prev["N_unmeth"].to_numpy().astype(np.int32, copy=False), *u_chunks]
+        if fasta is not None:
+            prior_strand_u8 = _strand_series_to_u8(prev["strand"])
+
+    p = p_chunks[0] if len(p_chunks) == 1 else np.concatenate(p_chunks)
+    m = m_chunks[0] if len(m_chunks) == 1 else np.concatenate(m_chunks)
+    u = u_chunks[0] if len(u_chunks) == 1 else np.concatenate(u_chunks)
+
+    if len(p) == 0:
+        return _ChromFlushResult()
+
+    p = np.ascontiguousarray(p, dtype=np.int32)
+    m = np.ascontiguousarray(m, dtype=np.int32)
+    u = np.ascontiguousarray(u, dtype=np.int32)
+
+    if fasta is None:
+        is_sorted, needs_merge = _check_sorted_and_merge_needed(p)
+        if not is_sorted:
+            order = np.argsort(p, kind="stable")
+            p = p[order]
+            m = m[order]
+            u = u[order]
+        n_paired = 0
+        if merge_strands and needs_merge:
+            p, m, u, n_paired = _collapse_and_pair_sorted_cpgs(p, m, u)
+        strand_col = pl.repeat("*", len(p), dtype=pl.Utf8, eager=True)
+        stats = _ChromFlushResult(n_paired=n_paired)
+    else:
+        seq = _read_chrom_seq_u8(fasta, chrom, fasta_lock)
+        if prior_strand_u8 is not None:
+            new_pos_start = len(prior_strand_u8)
+            new_strand_u8, new_minus = _infer_strand_from_seq(p[new_pos_start:], seq)
+            strand_u8 = np.concatenate([prior_strand_u8, new_strand_u8])
+            n_minus = int(np.count_nonzero(prior_strand_u8 == ord("-"))) + new_minus
+        else:
+            strand_u8, n_minus = _infer_strand_from_seq(p, seq)
+
+        is_sorted, _ = _check_sorted_and_merge_needed(p)
+        if not is_sorted:
+            order = np.argsort(p, kind="stable")
+            p = p[order]
+            m = m[order]
+            u = u[order]
+            strand_u8 = strand_u8[order]
+
+        if merge_strands and n_minus > 0:
+            p, m, u, n_p, n_up, n_um = _merge_strand_labeled_cpgs(p, strand_u8, m, u)
+            strand_col = pl.repeat("+", len(p), dtype=pl.Utf8, eager=True)
+            stats = _ChromFlushResult(
+                n_paired=n_p,
+                n_unpaired_plus=n_up,
+                n_unpaired_minus=n_um,
+            )
+        else:
+            strand_col = _strand_u8_to_series(strand_u8)
+            stats = _ChromFlushResult()
+
+    if len(p) == 0:
+        return stats
+
+    cov = m + u
+    n = len(p)
+    sub = pl.DataFrame(
+        {
+            "chrom": pl.repeat(chrom, n, dtype=pl.Utf8, eager=True),
+            "pos": pl.Series("pos", p, dtype=pl.Int32),
+            "strand": strand_col,
+            "context": pl.repeat(context, n, dtype=pl.Utf8, eager=True),
+            "N_meth": pl.Series("N_meth", m, dtype=pl.Int32),
+            "N_unmeth": pl.Series("N_unmeth", u, dtype=pl.Int32),
+            "coverage": pl.Series("coverage", cov, dtype=pl.Int32),
+            "sample": pl.repeat(sample_name, n, dtype=pl.Utf8, eager=True),
+        }
+    )
+    part_dir.mkdir(exist_ok=True)
+    sub.write_parquet(
+        str(part_path),
+        compression="zstd",
+        row_group_size=row_group_size,
+    )
+    return stats
+
+
+# Public API
+
+
 def convert_sample(
     input_path: str,
     sample_name: str,
@@ -571,6 +786,9 @@ def convert_sample(
     format: str = "bismark",
     coordinate_base: str = "auto",
     canonical_only: bool = False,
+    *,
+    _write_workers: int = 2,
+    _chunk_size: int = 1_000_000,
 ) -> str:
     """Convert a Bismark .cov or MethylDackel .bedGraph file into a
     partitioned Parquet store.
@@ -591,15 +809,15 @@ def convert_sample(
         ("CpG", "CHG", "CHH"). Default "CpG".
     reference_fasta : str, optional
         Path to an indexed reference FASTA. When provided, strand is inferred
-        from the reference base at each position . Without this
-        argument, strand defaults to "*".
+        from the reference base at each position. Without this argument,
+        strand defaults to "*".
     merge_strands : bool
         If True (default), merge + and - strand CpG pairs into single sites
-        at the + strand position . This is appropriate for .cov files
+        at the + strand position. This is appropriate for .cov files
         from bismark_methylation_extractor with both strands. Files from
         bismark2bedGraph are typically already strand-merged.
-    format : {"bismark", "methyldackel"}
-        Source format. Both use the same 6-column layout
+    format : {"bismark", "methyldackel", "combined_strand_bed"}
+        Source format. Bismark and MethylDackel use the same 6-column layout
         (chrom, start, end, methylation_percent, count_methylated,
         count_unmethylated); MethylDackel prepends a one-line ``track``
         header that is skipped automatically. Default "bismark".
@@ -638,119 +856,167 @@ def convert_sample(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    if format == "combined_strand_bed":
-        # 12-col methylation BED: use the combined-strand triplet (cols 10-12).
-        # Project to the canonical Bismark layout so downstream is unchanged.
-        # This BED is genuinely 0-based half-open, so pos = start (no shift).
-        resolved_base = "zero_based"
-        lf = (
-            pl.scan_csv(
-                str(p),
-                separator="\t",
-                has_header=False,
-                skip_rows=_FORMAT_SKIP_ROWS[format],
-                new_columns=_COMBINED_BED_COLUMNS,
-                schema_overrides=_COMBINED_BED_SCHEMA,
-            )
-            .with_columns(
-                [
-                    pl.col("M").alias("N_meth"),
-                    (pl.col("T") - pl.col("M")).cast(pl.Int32).alias("N_unmeth"),
-                    pl.col("T").alias("coverage"),
-                    pl.lit(sample_name).alias("sample"),
-                    pl.col("start").alias("pos"),
-                    pl.lit(context).alias("context"),
-                ]
-            )
-            .select(
-                ["chrom", "pos", "context", "N_meth", "N_unmeth", "coverage", "sample", "start"]
-            )
-        )
-    else:
-        raw_lf = pl.scan_csv(
-            str(p),
-            separator="\t",
-            has_header=False,
-            skip_rows=_FORMAT_SKIP_ROWS[format],
-            new_columns=_COV_COLUMNS,
-            schema_overrides=_COV_SCHEMA,
-        )
-        # Bismark .cov is 1-based (start == end); MethylDackel bedGraph is
-        # 0-based. Resolve the offset so pos is always 0-based. (C1)
-        offset, resolved_base = _resolve_coordinate_offset(raw_lf, format, coordinate_base)
-        lf = raw_lf.with_columns(
-            [
-                (pl.col("N_meth") + pl.col("N_unmeth")).alias("coverage"),
-                pl.lit(sample_name).alias("sample"),
-                (pl.col("start") + offset).alias("pos"),
-                pl.lit(context).alias("context"),
-            ]
-        ).select(
-            [
-                "chrom",
-                "pos",
-                "context",
-                "N_meth",
-                "N_unmeth",
-                "coverage",
-                "sample",
-                "start",
-            ]  # start retained only to be dropped below; strand
-            # inference uses the 0-based `pos` column
-        )
+    lf, resolved_base = _build_projected_lazyframe(p, format, coordinate_base)
 
-    df = lf.collect()
+    fasta = _open_fasta(reference_fasta) if reference_fasta is not None else None
+    fasta_lock = threading.Lock() if fasta is not None else None
 
-    # Opt-in canonical filter: drop unplaced / alt contigs before strand work
-    # and the partition write so they never reach the store. Filtering on
-    # the distinct chromosome names keeps the audit log to one line.
-    if canonical_only:
-        kept = filter_canonical_logged(
-            df.get_column("chrom").unique().sort().to_list(),
-            context=f"convert/{sample_name}",
-        )
-        df = df.filter(pl.col("chrom").is_in(kept))
+    _warmup_kernels()
 
-    # Strand inference : requires reference FASTA via pyfaidx
-    if reference_fasta is not None:
-        strand_series = _infer_strand(df, reference_fasta)
-    else:
-        strand_series = pl.Series("strand", ["*"] * len(df), dtype=pl.Utf8)
+    seen_chroms: set[str] = set()
+    cur_chrom: str | None = None
+    p_buf: list[np.ndarray] = []
+    m_buf: list[np.ndarray] = []
+    u_buf: list[np.ndarray] = []
+    deferred: dict[str, tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]] = {}
+    deferred_rows = 0
 
-    df = (
-        df.with_columns(strand_series)
-        .drop("start")
-        .select(["chrom", "pos", "strand", "context", "N_meth", "N_unmeth", "coverage", "sample"])
-    )
-
-    # CpG strand merging : merge + and - strand pairs if requested.
-    # When reference_fasta is given, strand labels (+/-) are available and
-    # _merge_cpg_pairs uses them directly.  Without a reference, strand is
-    # unknown ("*") for every row; _merge_cpg_pairs_by_position recovers
-    # dyad structure from position alone via a greedy per-chrom pairwise pass
-    # (heuristic -- a one-time warning advises users to pass reference_fasta=
-    # for guaranteed accuracy).
-    if merge_strands and reference_fasta is not None:
-        df = _merge_cpg_pairs(df)
-    elif merge_strands and reference_fasta is None:
-        df = _merge_cpg_pairs_by_position(df)
+    chrom_futures: dict[str, Future[_ChromFlushResult]] = {}
+    all_futures: list[Future[_ChromFlushResult]] = []
 
     # Stage on the destination filesystem so promotion uses a rename.
     # Replace the whole sample, even when filtering leaves no chromosomes.
     # A failed write leaves the previous sample intact.
-    with tempfile.TemporaryDirectory(prefix=".epykit_convert_", dir=out) as temp_root:
-        temp_sample_dir = _sample_dir(Path(temp_root), sample_name)
-        temp_sample_dir.mkdir(parents=True)
-        for key, sub in df.partition_by("chrom", as_dict=True, maintain_order=False).items():
-            chrom = key[0] if isinstance(key, tuple) else key
-            part_dir = temp_sample_dir / f"chrom={chrom}"
-            part_dir.mkdir()
-            sub.write_parquet(
-                str(part_dir / "part-0.parquet"),
-                compression="zstd",
-                row_group_size=row_group_size,
-            )
-        _promote_sample_dir(temp_sample_dir, _sample_dir(out, sample_name))
+    try:
+        with tempfile.TemporaryDirectory(prefix=".epykit_convert_", dir=out) as temp_root:
+            temp_sample_dir = _sample_dir(Path(temp_root), sample_name)
+            temp_sample_dir.mkdir(parents=True)
+
+            workers = max(1, int(_write_workers))
+            with ThreadPoolExecutor(max_workers=workers) as writer_pool:
+
+                def _submit_chrom(
+                    chrom: str,
+                    pc: list[np.ndarray],
+                    mc: list[np.ndarray],
+                    uc: list[np.ndarray],
+                ) -> None:
+                    prior = chrom_futures.get(chrom)
+                    fut = writer_pool.submit(
+                        _flush_chrom_arrays,
+                        chrom,
+                        pc,
+                        mc,
+                        uc,
+                        sample_name=sample_name,
+                        context=context,
+                        row_group_size=row_group_size,
+                        merge_strands=merge_strands,
+                        fasta=fasta,
+                        fasta_lock=fasta_lock,
+                        temp_sample_dir=temp_sample_dir,
+                        prior_future=prior,
+                    )
+                    chrom_futures[chrom] = fut
+                    all_futures.append(fut)
+
+                def _flush_current() -> None:
+                    nonlocal cur_chrom, p_buf, m_buf, u_buf
+                    if cur_chrom is None:
+                        return
+                    _submit_chrom(cur_chrom, p_buf, m_buf, u_buf)
+                    cur_chrom = None
+                    p_buf = []
+                    m_buf = []
+                    u_buf = []
+
+                def _flush_deferred() -> None:
+                    nonlocal deferred_rows
+                    for ch, (pc, mc, uc) in list(deferred.items()):
+                        _submit_chrom(ch, pc, mc, uc)
+                    deferred.clear()
+                    deferred_rows = 0
+
+                for batch in _iter_batches(lf, chunk_size=_chunk_size):
+                    if batch.height == 0:
+                        continue
+                    rle = batch["chrom"].rle().struct.unnest()
+                    run_vals = rle["value"].to_list()
+                    run_lens = rle["len"].to_numpy()
+                    seen_chroms.update(run_vals)
+
+                    pos_np = batch["pos"].to_numpy()
+                    meth_np = batch["N_meth"].to_numpy()
+                    unmeth_np = batch["N_unmeth"].to_numpy()
+
+                    multi_run = len(run_vals) > 1
+                    batch_interleaved = len(run_vals) != len(set(run_vals))
+
+                    if not batch_interleaved and not deferred:
+                        start = 0
+                        for chrom, length in zip(run_vals, run_lens, strict=True):
+                            end = start + int(length)
+                            if canonical_only and not is_canonical_chrom(chrom):
+                                start = end
+                                continue
+                            if cur_chrom is not None and chrom != cur_chrom:
+                                _flush_current()
+                            cur_chrom = chrom
+                            if multi_run:
+                                p_buf.append(pos_np[start:end].copy())
+                                m_buf.append(meth_np[start:end].copy())
+                                u_buf.append(unmeth_np[start:end].copy())
+                            else:
+                                p_buf.append(pos_np)
+                                m_buf.append(meth_np)
+                                u_buf.append(unmeth_np)
+                            start = end
+                    else:
+                        if cur_chrom is not None:
+                            deferred[cur_chrom] = (p_buf, m_buf, u_buf)
+                            deferred_rows += sum(len(a) for a in p_buf)
+                            cur_chrom = None
+                            p_buf = []
+                            m_buf = []
+                            u_buf = []
+                        start = 0
+                        for chrom, length in zip(run_vals, run_lens, strict=True):
+                            end = start + int(length)
+                            if canonical_only and not is_canonical_chrom(chrom):
+                                start = end
+                                continue
+                            entry = deferred.get(chrom)
+                            if entry is None:
+                                entry = ([], [], [])
+                                deferred[chrom] = entry
+                            entry[0].append(pos_np[start:end].copy())
+                            entry[1].append(meth_np[start:end].copy())
+                            entry[2].append(unmeth_np[start:end].copy())
+                            deferred_rows += end - start
+                            start = end
+                        if deferred_rows >= _DEFERRED_ROW_LIMIT:
+                            _flush_deferred()
+
+                _flush_current()
+                if deferred:
+                    _flush_deferred()
+
+            # Gather all futures (propagating any worker exception) and aggregate stats.
+            results = [fut.result() for fut in all_futures]
+
+            if canonical_only and seen_chroms:
+                filter_canonical_logged(sorted(seen_chroms), context=f"convert/{sample_name}")
+
+            if merge_strands and reference_fasta is None:
+                n_paired_total = sum(r.n_paired for r in results)
+                if n_paired_total > 0:
+                    logger.warning(
+                        "convert: merge_strands=True but no reference_fasta given — "
+                        "CpG dyads are merged by position (strand-free heuristic). "
+                        "Paired %d dyads. "
+                        "For guaranteed strand-aware merging pass reference_fasta=.",
+                        n_paired_total,
+                    )
+            elif merge_strands and reference_fasta is not None:
+                n_paired_total = sum(r.n_paired for r in results)
+                n_up_total = sum(r.n_unpaired_plus for r in results)
+                n_um_total = sum(r.n_unpaired_minus for r in results)
+                _log_strand_pairing_warning(n_paired_total, n_up_total, n_um_total)
+
+            _promote_sample_dir(temp_sample_dir, _sample_dir(out, sample_name))
+    finally:
+        if fasta is not None:
+            fasta.close()
 
     return resolved_base
 
@@ -765,14 +1031,18 @@ def ensure_converted_sample(
     format: str = "bismark",
     coordinate_base: str = "auto",
     canonical_only: bool = False,
+    merge_strands: bool = True,
+    *,
+    _write_workers: int = 2,
 ) -> bool:
     """Convert a sample unless a valid on-disk conversion already exists.
 
     Returns True when a fresh conversion was performed, False when the
     existing partitioned store was reused without changes. The conversion
-    settings, including ``canonical_only``, are part of the per-sample
-    manifest; a sample cached under different settings is rebuilt and its
-    whole partition directory replaced, so no stale contig survives.
+    settings, including ``canonical_only`` and ``merge_strands``, are part of
+    the per-sample manifest; a sample cached under different settings is
+    rebuilt and its whole partition directory replaced, so no stale contig
+    survives.
     """
     source_path = Path(input_path)
     output_root = Path(output_dir)
@@ -786,6 +1056,7 @@ def ensure_converted_sample(
         format=format,
         coordinate_base=coordinate_base,
         canonical_only=canonical_only,
+        merge_strands=merge_strands,
     ):
         return False
 
@@ -801,9 +1072,11 @@ def ensure_converted_sample(
             row_group_size=row_group_size,
             context=context,
             reference_fasta=reference_fasta,
+            merge_strands=merge_strands,
             format=format,
             coordinate_base=coordinate_base,
             canonical_only=canonical_only,
+            _write_workers=_write_workers,
         )
         temp_sample_dir = _sample_dir(temp_root, sample_name)
         chroms = _expected_chrom_dirs(temp_sample_dir)
@@ -816,6 +1089,7 @@ def ensure_converted_sample(
             coordinate_base=coordinate_base,
             resolved_coordinate_base=resolved_base,
             canonical_only=canonical_only,
+            merge_strands=merge_strands,
         )
         _write_json(_manifest_path(temp_sample_dir), _manifest_payload(manifest))
         _promote_sample_dir(temp_sample_dir, final_sample_dir)

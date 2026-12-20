@@ -42,17 +42,22 @@ except PackageNotFoundError:
     # editable install or running from source without install
     __version__ = "0.0.0+unknown"
 
-from . import pl, pp, query, tl
-from ._config import get_tmp_dir, set_tmp_dir
-from ._dmc_store import DMCStore
-from ._glm import build_design
-from .annotate import (
+from ._config import _ensure_numba_cache_dir, get_tmp_dir, set_tmp_dir
+
+# Configure a writable Numba cache directory before importing any module that
+# decorates kernels with @njit(cache=True) (critical on read-only HPC/containers).
+_ensure_numba_cache_dir()
+
+from . import pl, pp, query, tl  # noqa: E402
+from ._dmc_store import DMCStore  # noqa: E402
+from ._glm import build_design  # noqa: E402
+from .annotate import (  # noqa: E402
     HOMER_FEATURES,
     annotate_cpg_islands,
     annotate_features,
 )
-from .convert import convert_sample
-from .dmr import (
+from .convert import convert_sample  # noqa: E402
+from .dmr import (  # noqa: E402
     DMR_PRESETS,
     call_dmr_chain_merge,
     call_dmr_sliding_window,
@@ -61,29 +66,35 @@ from .dmr import (
 )
 
 # Export (lazy heavy deps inside)
-from .export import dmcs_to_bed, dmrs_to_bed, export_tables, to_bedgraph, to_bigwig
-from .io import (
+from .export import (  # noqa: E402
+    dmcs_to_bed,
+    dmrs_to_bed,
+    export_tables,
+    to_bedgraph,
+    to_bigwig,
+)
+from .io import (  # noqa: E402
     load,
     read_bismark,
     read_combined_strand_bed,
     read_methyldackel,
     read_nfcore_methylseq,
 )
-from .methyldata import MethylData
-from .qc import (
+from .methyldata import MethylData  # noqa: E402
+from .qc import (  # noqa: E402
     bisulfite_conversion_rate,
     contamination_estimate,
     coverage_uniformity,
     global_methylation_report,
     sex_check,
 )
-from .qc import (
+from .qc import (  # noqa: E402
     power as power_calc,
 )
-from .qc import (
+from .qc import (  # noqa: E402
     sample_correlation as sample_correlation_qc,
 )
-from .report import generate_report
+from .report import generate_report  # noqa: E402
 
 __all__ = [
     "DMR_PRESETS",
