@@ -19,16 +19,18 @@ from ._common import (
 _SMOOTHING_ENGINE = "lr"
 
 
-def _smoothing_opts(args: argparse.Namespace) -> tuple[bool, int]:
+def _smoothing_opts(args: argparse.Namespace) -> tuple[bool | None, int]:
     """``(smoothing, smoothing_span_bp)`` from the parsed flags.
 
-    Exits with a usage error when smoothing is on with a non-positive span.
-    The engine check runs separately, after ``--allow-n1`` may have
-    resolved ``--test`` to ``fisher``.
+    ``None`` means the user did not pass ``--smoothing`` or ``--no-smoothing``;
+    the handler resolves it to ``True`` for ``--test lr`` and ``False``
+    otherwise. Exits with a usage error when smoothing is enabled with a
+    non-positive span.
     """
-    smoothing = bool(getattr(args, "smoothing", False))
+    raw = getattr(args, "smoothing", None)
+    smoothing = None if raw is None else bool(raw)
     span = int(getattr(args, "smoothing_span_bp", 500))
-    if smoothing and span <= 0:
+    if smoothing is True and span <= 0:
         raise SystemExit(
             f"error: --smoothing-span-bp must be a positive number of base pairs "
             f"when --smoothing is set (got {span})."
@@ -37,8 +39,8 @@ def _smoothing_opts(args: argparse.Namespace) -> tuple[bool, int]:
 
 
 def _refuse_unconsumed_smoothing(args: argparse.Namespace, *, reason: str) -> None:
-    """Exit when ``--smoothing`` was given to a path that does not read it."""
-    if getattr(args, "smoothing", False):
+    """Exit when ``--smoothing`` was explicitly given to a path that does not read it."""
+    if getattr(args, "smoothing", None) is True:
         raise SystemExit(
             f"error: --smoothing is an option of the {_SMOOTHING_ENGINE} engine and "
             f"{reason}. Drop --smoothing, or run the binary treatment / control path "
@@ -107,6 +109,14 @@ def _cmd_dmc(args: argparse.Namespace):
     # which does not read the smoothing knobs either.
     if args.test != _SMOOTHING_ENGINE:
         _refuse_unconsumed_smoothing(args, reason=f"--test {args.test} does not consume it")
+    smoothing_enabled = (
+        (args.test == _SMOOTHING_ENGINE) if smoothing is None else bool(smoothing)
+    )
+    if smoothing_enabled and smoothing_span_bp <= 0:
+        raise SystemExit(
+            f"error: --smoothing-span-bp must be a positive number of base pairs "
+            f"when smoothing is enabled (got {smoothing_span_bp})."
+        )
 
     print(f"Treatment samples: {treatment_samples}")
     print(f"Control samples:   {control_samples}")
@@ -117,8 +127,10 @@ def _cmd_dmc(args: argparse.Namespace):
             f"Per-site guards:   min_samples_treatment={args.min_samples_treatment}, "
             f"min_samples_control={args.min_samples_control}"
         )
-    if smoothing:
-        print(f"Smoothing:         DSS-style box, span {smoothing_span_bp} bp")
+    if smoothing_enabled:
+        print(f"Smoothing:         spatial tricube hybrid, span {smoothing_span_bp} bp")
+    elif args.test == _SMOOTHING_ENGINE:
+        print("Smoothing:         off (--no-smoothing)")
     if canonical_only:
         print("Chromosomes:       canonical set only (--canonical-only)")
 
@@ -136,7 +148,7 @@ def _cmd_dmc(args: argparse.Namespace):
         dispersion=args.dispersion,
         reference=args.reference,
         return_store=True,
-        smoothing=smoothing,
+        smoothing=smoothing_enabled,
         smoothing_span_bp=smoothing_span_bp,
         canonical_only=canonical_only,
     )
@@ -281,13 +293,21 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
         "--smoothing",
         dest="smoothing",
         action="store_true",
-        default=False,
+        default=None,
         help=(
-            "DSS-style per-sample count smoothing for --test lr: replace each "
-            "sample's raw counts by a uniform-box average over the CpGs within "
-            "+/- half the span before the test (DMLfit.multiFactor(smoothing=TRUE)). "
-            "Default: off. Not accepted with the other engines or with --formula / "
-            "--contrast."
+            "Enable spatial-correlation-exact tricube hybrid smoothing for "
+            "--test lr (default: on for lr). Not accepted with the other "
+            "engines or with --formula / --contrast."
+        ),
+    )
+    p_dmc.add_argument(
+        "--no-smoothing",
+        dest="smoothing",
+        action="store_false",
+        default=None,
+        help=(
+            "Disable spatial hybrid smoothing and run strictly single-CpG "
+            "robust Beta-Binomial EB inference for --test lr."
         ),
     )
     p_dmc.add_argument(

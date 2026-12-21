@@ -47,7 +47,7 @@ class DMCConfig:
     resumable: bool = False
     materialize: bool = True
     use_smoothed: bool = False
-    smoothing: bool = False
+    smoothing: bool = True
     smoothing_span_bp: int = 500
     canonical_only: bool = False
     fdr_method: str = "fdr_bh"
@@ -114,6 +114,7 @@ class DMCConfig:
         span does not invalidate a cache.
         """
         params = {
+            "dmc_variance_revision": "2026-12-bb-robust-eb-spatial-v4",
             "support_schema_revision": "2026-10-09-observed-replicates-v1",
             "test": selected_test,
             "chromosomes": self.chromosomes,
