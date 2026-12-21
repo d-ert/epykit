@@ -103,10 +103,11 @@ epykit dmr \
 
 Key properties and requirements of `regional_gls`:
 
-- **Sample design**: requires independent exchangeable samples with at least 2
-  replicates per group (`design=`, `covariates=`, and `empirical_strata=` raise
-  `NotImplementedError`). Uses `backend="sequential"` with internal thread
-  parallelism controlled by `n_workers` (up to 8 threads by default).
+- **Sample design**: defaults to independent exchangeable samples with at least
+  2 replicates per group (`backend="sequential"` with internal thread
+  parallelism controlled by `n_workers`, up to 8 threads by default). For
+  matched-pair and covariate-adjusted cohorts, see
+  [Paired and Covariate Designs](#paired-and-covariate-designs) below.
 - **Candidate storage**: filtered calls (`selection_column <= min_mean_qvalue`,
   or all candidates when `min_mean_qvalue=None`) are stored in `md.uns["dmr"]`;
   all pre-filter candidates are always preserved in `md.uns["dmr_candidates"]`.
@@ -118,6 +119,28 @@ Key properties and requirements of `regional_gls`:
   including observed/mirror scans).
 - **`combined_pvalue`** is a descriptive pooled selected-region score tail, not
   an exact per-region randomization p-value.
+
+#### Paired and Covariate Designs
+
+The default unpaired two-group path is untouched when `empirical_strata`,
+`design`, and `covariates` are omitted. When supplied, `regional_gls` routes to
+dedicated analytical-REML extensions in `src/epykit/_regional_gls_design.py`:
+
+- **Paired designs** (`empirical_strata="<col>"`, $D \ge 3$ matched 1:1
+  control/treatment pairs such as tumor vs matched normal or trio-phased
+  `hap1` vs `hap2`): computes within-donor arcsine differences to cancel
+  donor-locus baselines identically, fits CAR + donor-heterogeneity REML
+  (with exact block-diagonal observed-data REML for partial pair coverage), and
+  calibrates via complementary-orbit within-donor sign-flip permutations
+  ($2^D$ group).
+- **Covariate / formula designs** (`covariates=[...]` or
+  `design="~ treatment + age + batch"`, requiring $n - \operatorname{rank}(Z) \ge 3$):
+  projects out the reduced nuisance design matrix $Z$ via an orthonormal
+  complement basis $U$ ($U^\top U = I_{S-p}$), preserving exact $O(K)$ CAR +
+  sample-offset REML and calibrating with Freedman-Lane residual permutations
+  (`Q_pi = U' P_pi U`).
+
+Passing both `empirical_strata` and `design`/`covariates` raises `ValueError`.
 
 ### `chain_merge`
 

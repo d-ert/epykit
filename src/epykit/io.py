@@ -51,6 +51,7 @@ def _convert_samples_batch(
     canonical_only: bool,
     merge_strands: bool,
     n_jobs: int | None,
+    mod_code: str | None = None,
 ) -> None:
     """Convert a batch of samples into ``cache_store_dir`` with bounded parallelism."""
     store_root = Path(cache_store_dir)
@@ -62,13 +63,14 @@ def _convert_samples_batch(
     for idx, (path, sample_id) in enumerate(files):
         sample_path = _sample_dir(store_root, sample_id)
         if not _can_reuse_sample(
-            Path(path),
+            path,
             sample_path,
             _DEFAULT_ROW_GROUP_SIZE,
             format=source_format,
             coordinate_base=coordinate_base,
             canonical_only=canonical_only,
             merge_strands=merge_strands,
+            mod_code=mod_code,
         ):
             uncached_indices.append(idx)
 
@@ -94,6 +96,7 @@ def _convert_samples_batch(
                 coordinate_base=coordinate_base,
                 canonical_only=canonical_only,
                 merge_strands=merge_strands,
+                mod_code=mod_code,
                 _write_workers=2,
             )
     else:
@@ -111,6 +114,7 @@ def _convert_samples_batch(
                 coordinate_base=coordinate_base,
                 canonical_only=canonical_only,
                 merge_strands=merge_strands,
+                mod_code=mod_code,
                 _write_workers=1,
             )
             return idx, converted
@@ -211,8 +215,10 @@ def _read_methylation_samplesheet(
     canonical_only: bool = False,
     merge_strands: bool = True,
     n_jobs: int | None = None,
+    mod_code: str | None = None,
+    assay: str = "wgbs",
 ) -> MethylData:
-    """Backend shared by ``read_bismark`` and ``read_methyldackel``."""
+    """Backend shared by samplesheet readers (Bismark, MethylDackel, bedMethyl, pb-CpG-tools)."""
     obs_rows, files = _build_obs_from_samplesheet(
         samplesheet,
         treatment_group,
@@ -232,6 +238,7 @@ def _read_methylation_samplesheet(
         canonical_only=canonical_only,
         merge_strands=merge_strands,
         n_jobs=n_jobs,
+        mod_code=mod_code,
     )
 
     n_sites_raw = _count_store_rows(cache_store_dir)
@@ -239,8 +246,18 @@ def _read_methylation_samplesheet(
         "samplesheet": samplesheet,
         "pipeline": pipeline,
         "source_format": source_format,
+        "assay": assay,
         "epykit_version": _epykit_version(),
     }
+    if mod_code is not None:
+        uns["mod_code"] = mod_code
+    if source_format == "bedmethyl":
+        from .qc import longread_qc_report
+
+        sample_ids = [sid for _, sid in files]
+        lr_qc_df = longread_qc_report(cache_store_dir, sample_ids)
+        if lr_qc_df.height > 0:
+            uns["longread_qc"] = lr_qc_df
     if n_sites_raw is not None:
         uns["n_sites_raw"] = n_sites_raw
     uns["_store_history"] = [{"step": "raw", "path": cache_store_dir, "n_sites": n_sites_raw}]
@@ -432,6 +449,375 @@ def read_combined_strand_bed(
         merge_strands=merge_strands,
         n_jobs=n_jobs,
     )
+
+
+def read_bedmethyl(
+    samplesheet: str,
+    treatment_group: str | None = None,
+    control_group: str | None = None,
+    assembly: str = "unknown",
+    store_dir: str = "methyl_store",
+    context: str = "CpG",
+    mod_code: str = "m",
+    groups: list[str] | None = None,
+    canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
+) -> MethylData:
+    """Read a samplesheet of ONT ``modkit pileup`` / ENCODE bedMethyl files.
+
+    Supports both modern 18-column tab-delimited bedMethyl (including
+    ``wf-human-variation`` / ``modkit pileup --only-tabs`` and optional
+    ``--header`` rows) and legacy mixed tab+space ``modkit`` output (tabs
+    for columns 1-9, spaces for columns 10-18).
+
+    Because ``modkit`` outputs with Dorado ``5mCG_5hmCG`` (or ``6mA``) models
+    interleave multiple modification codes at the same coordinate, rows are
+    filtered by ``mod_code``:
+
+    * ``mod_code="m"`` (default): 5mC only (``N_meth = Nmod``,
+      ``N_unmeth = Nvalid_cov - Nmod``).
+    * ``mod_code="h"``: 5hmC only.
+    * ``mod_code="m+h"``: **WGBS-equivalent** total modified cytosine
+      (sums ``Nmod`` across ``m`` and ``h`` at each ``(chrom, pos, strand)``
+      against ``Nvalid_cov``).
+
+    Explicit ``+`` / ``-`` strand labels in column 6 are merged directly
+    without needing a ``reference_fasta``; already strand-combined inputs
+    (``strand == "."``, from ``modkit pileup --combine-strands``) are stored
+    with ``strand="*"`` without heuristic dyad pairing.
+
+    To combine split files belonging to the same sample (for example, ONT
+    ``wf-human-variation`` outputs ``hap1`` + ``hap2`` + ``ungrouped``, or
+    multiple flowcells), join their paths with ``";"`` in the samplesheet's
+    ``path`` column (e.g. ``"s1.1.bedmethyl.gz;s1.2.bedmethyl.gz;s1.ungrouped.bedmethyl.gz"``).
+    Disjoint read counts are summed per site after per-file ``mod_code``
+    resolution.
+
+    Parameters are otherwise identical to :func:`read_bismark`.
+    """
+    return _read_methylation_samplesheet(
+        samplesheet,
+        pipeline="bedmethyl",
+        source_format="bedmethyl",
+        assay="ont",
+        mod_code=mod_code,
+        canonical_only=canonical_only,
+        treatment_group=treatment_group,
+        control_group=control_group,
+        groups=groups,
+        assembly=assembly,
+        store_dir=store_dir,
+        context=context,
+        reference_fasta=None,
+        coordinate_base="auto",
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
+    )
+
+
+def read_pbcpg(
+    samplesheet: str,
+    treatment_group: str | None = None,
+    control_group: str | None = None,
+    assembly: str = "unknown",
+    store_dir: str = "methyl_store",
+    context: str = "CpG",
+    reference_fasta: str | None = None,
+    groups: list[str] | None = None,
+    canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
+) -> MethylData:
+    """Read a samplesheet of PacBio ``pb-CpG-tools`` BED files.
+
+    Ingests output from ``aligned_bam_to_cpg_scores`` (``combined``, ``hap1``,
+    or ``hap2`` BED / ``.bed.gz`` files), skipping ``##`` metadata and ``#``
+    header lines automatically and auto-detecting:
+
+    * **10-column ``--pileup-mode count``**: uses exact integer
+      ``modified_site_count`` and ``unmodified_site_count`` (columns 7-8).
+    * **9-column ``--pileup-mode model``**: rounds ``est_mod_count`` and
+      ``est_unmod_count`` (columns 7-8) to ``Int32``.
+
+    ``pb-CpG-tools`` outputs are 0-based and already strand-combined, so
+    heuristic ``(p, p + 1)`` dyad pairing is never applied.
+
+    Parameters are otherwise identical to :func:`read_bismark`.
+    """
+    return _read_methylation_samplesheet(
+        samplesheet,
+        pipeline="pbcpg",
+        source_format="pbcpg",
+        assay="pacbio",
+        canonical_only=canonical_only,
+        treatment_group=treatment_group,
+        control_group=control_group,
+        groups=groups,
+        assembly=assembly,
+        store_dir=store_dir,
+        context=context,
+        reference_fasta=reference_fasta,
+        coordinate_base="auto",
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
+    )
+
+
+def _build_phased_obs_from_samplesheet(
+    samplesheet: str,
+) -> tuple[list[dict], list[tuple[str, str]]]:
+    """Parse a phased samplesheet (wide or long layout) into obs rows and files.
+
+    Supported CSV layouts:
+
+    * **Wide layout**: ``sample_id, hap1_path, hap2_path`` (plus optional
+      ``group`` and covariate columns). Expands each donor row into two
+      haplotype entries (``<sample_id>_hap1`` with ``treatment=1`` and
+      ``<sample_id>_hap2`` with ``treatment=0``), preserving ``donor=sample_id``.
+    * **Long layout**: ``sample_id, donor, haplotype, path`` (where
+      ``haplotype`` is one of ``hap1``/``hap2``, ``1``/``2``, ``h1``/``h2``,
+      or ``mat``/``pat``).
+    """
+    try:
+        with open(samplesheet) as handle:
+            rows = list(csv.DictReader(handle))
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"samplesheet not found: {samplesheet}") from exc
+    if not rows:
+        raise ValueError("samplesheet contains no rows")
+
+    cols = set(rows[0].keys())
+    obs_rows: list[dict] = []
+    files: list[tuple[str, str]] = []
+
+    if {"sample_id", "hap1_path", "hap2_path"} <= cols:
+        for row in rows:
+            donor = row["sample_id"]
+            extras = {
+                k: v for k, v in row.items() if k not in {"sample_id", "hap1_path", "hap2_path"}
+            }
+            for hap, path_col, trt in (("hap1", "hap1_path", 1), ("hap2", "hap2_path", 0)):
+                sid = f"{donor}_{hap}"
+                obs_row = {
+                    "sample_id": sid,
+                    "donor": donor,
+                    "haplotype": hap,
+                    "group": hap,
+                    "treatment": trt,
+                    "path": row[path_col],
+                    **extras,
+                }
+                obs_rows.append(obs_row)
+                files.append((row[path_col], sid))
+        return obs_rows, files
+
+    if {"sample_id", "donor", "haplotype", "path"} <= cols:
+        hap1_labels = {"hap1", "1", "h1", "mat", "maternal"}
+        hap2_labels = {"hap2", "2", "h2", "pat", "paternal"}
+        for row in rows:
+            raw_hap = row["haplotype"].strip().lower()
+            if raw_hap in hap1_labels:
+                hap_norm, trt = "hap1", 1
+            elif raw_hap in hap2_labels:
+                hap_norm, trt = "hap2", 0
+            else:
+                raise ValueError(
+                    f"Unrecognised haplotype {row['haplotype']!r} for sample {row['sample_id']!r}; "
+                    "expected hap1/hap2, 1/2, h1/h2, or mat/pat."
+                )
+            obs_row = {
+                "sample_id": row["sample_id"],
+                "donor": row["donor"],
+                "haplotype": hap_norm,
+                "group": row.get("group", hap_norm),
+                "treatment": trt,
+                "path": row["path"],
+            }
+            for k, v in row.items():
+                if k not in {"sample_id", "donor", "haplotype", "group", "path"}:
+                    obs_row[k] = v
+            obs_rows.append(obs_row)
+            files.append((row["path"], row["sample_id"]))
+        return obs_rows, files
+
+    raise ValueError(
+        "Phased samplesheet must have either wide columns (sample_id, hap1_path, hap2_path) "
+        f"or long columns (sample_id, donor, haplotype, path); got {sorted(cols)}."
+    )
+
+
+def _read_phased_samplesheet(
+    samplesheet: str,
+    *,
+    pipeline: str,
+    source_format: str,
+    assay: str,
+    assembly: str,
+    store_dir: str,
+    context: str,
+    mod_code: str | None,
+    canonical_only: bool,
+    merge_strands: bool,
+    n_jobs: int | None,
+) -> MethylData:
+    obs_rows, files = _build_phased_obs_from_samplesheet(samplesheet)
+    analysis_root = Path(store_dir)
+    cache_store_dir = str(analysis_root / ".cache" / "raw")
+    _convert_samples_batch(
+        files,
+        cache_store_dir,
+        context=context,
+        reference_fasta=None,
+        source_format=source_format,
+        coordinate_base="auto",
+        canonical_only=canonical_only,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
+        mod_code=mod_code,
+    )
+    n_sites_raw = _count_store_rows(cache_store_dir)
+    uns: dict = {
+        "samplesheet": samplesheet,
+        "pipeline": pipeline,
+        "source_format": source_format,
+        "assay": assay,
+        "phased": True,
+        "donor_col": "donor",
+        "haplotype_col": "haplotype",
+        "epykit_version": _epykit_version(),
+    }
+    if mod_code is not None:
+        uns["mod_code"] = mod_code
+    if source_format == "bedmethyl":
+        from .qc import longread_qc_report
+
+        lr_qc_df = longread_qc_report(cache_store_dir, [sid for _, sid in files])
+        if lr_qc_df.height > 0:
+            uns["longread_qc"] = lr_qc_df
+    if n_sites_raw is not None:
+        uns["n_sites_raw"] = n_sites_raw
+    uns["_store_history"] = [{"step": "raw", "path": cache_store_dir, "n_sites": n_sites_raw}]
+
+    md = MethylData(
+        obs=pl.DataFrame(obs_rows),
+        store=cache_store_dir,
+        assembly=assembly,
+        context=context,
+        uns=uns,
+    )
+    md.analysis_root = str(analysis_root)
+    return md
+
+
+def read_phased_bedmethyl(
+    samplesheet: str,
+    assembly: str = "unknown",
+    store_dir: str = "methyl_store_phased",
+    context: str = "CpG",
+    mod_code: str = "m",
+    canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
+) -> MethylData:
+    """Read phased ``hap1`` / ``hap2`` ONT ``modkit`` bedMethyl files for ASM analysis.
+
+    Accepts either a wide samplesheet (``sample_id, hap1_path, hap2_path``) or
+    a long samplesheet (``sample_id, donor, haplotype, path``). Populates
+    ``md.obs`` with ``donor``, ``haplotype`` (``"hap1"``/``"hap2"``), and
+    ``treatment`` (1 for ``hap1``, 0 for ``hap2``), ready for ``ep.tl.asm(md)``
+    or paired ``ep.tl.dmr(md, method="regional_gls", empirical_strata="donor")``.
+    """
+    return _read_phased_samplesheet(
+        samplesheet,
+        pipeline="bedmethyl_phased",
+        source_format="bedmethyl",
+        assay="ont",
+        assembly=assembly,
+        store_dir=store_dir,
+        context=context,
+        mod_code=mod_code,
+        canonical_only=canonical_only,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
+    )
+
+
+def read_phased_pbcpg(
+    samplesheet: str,
+    assembly: str = "unknown",
+    store_dir: str = "methyl_store_phased",
+    context: str = "CpG",
+    canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
+) -> MethylData:
+    """Read phased ``hap1`` / ``hap2`` PacBio ``pb-CpG-tools`` BED files for ASM analysis.
+
+    Accepts wide (``sample_id, hap1_path, hap2_path``) or long
+    (``sample_id, donor, haplotype, path``) samplesheets; see
+    :func:`read_phased_bedmethyl`.
+    """
+    return _read_phased_samplesheet(
+        samplesheet,
+        pipeline="pbcpg_phased",
+        source_format="pbcpg",
+        assay="pacbio",
+        assembly=assembly,
+        store_dir=store_dir,
+        context=context,
+        mod_code=None,
+        canonical_only=canonical_only,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
+    )
+
+
+def read_bedmethyl_5mc_5hmc(
+    samplesheet: str,
+    treatment_group: str | None = None,
+    control_group: str | None = None,
+    assembly: str = "unknown",
+    store_dir: str = "methyl_store",
+    context: str = "CpG",
+    groups: list[str] | None = None,
+    canonical_only: bool = False,
+    merge_strands: bool = True,
+    n_jobs: int | None = None,
+) -> tuple[MethylData, MethylData]:
+    """Read both 5mC (``mod_code="m"``) and 5hmC (``mod_code="h"``) from one bedMethyl samplesheet.
+
+    Stores 5mC under ``<store_dir>/5mc`` and 5hmC under ``<store_dir>/5hmc``
+    and returns ``(md_5mc, md_5hmc)`` ready for ``ep.tl.compare_5mc_5hmc(md_5mc, md_5hmc)``.
+    """
+    root = Path(store_dir)
+    md_5mc = read_bedmethyl(
+        samplesheet,
+        treatment_group=treatment_group,
+        control_group=control_group,
+        assembly=assembly,
+        store_dir=str(root / "5mc"),
+        context=context,
+        mod_code="m",
+        groups=groups,
+        canonical_only=canonical_only,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
+    )
+    md_5hmc = read_bedmethyl(
+        samplesheet,
+        treatment_group=treatment_group,
+        control_group=control_group,
+        assembly=assembly,
+        store_dir=str(root / "5hmc"),
+        context=context,
+        mod_code="h",
+        groups=groups,
+        canonical_only=canonical_only,
+        merge_strands=merge_strands,
+        n_jobs=n_jobs,
+    )
+    return md_5mc, md_5hmc
 
 
 def load(path: str) -> MethylData:

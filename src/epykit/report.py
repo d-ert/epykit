@@ -311,6 +311,16 @@ def _qc_rows(md: MethylData, thresholds: dict) -> tuple[list[dict], list[str]]:
             )
             if s:
                 statuses.append(s)
+        if "mod_fail_rate" in has:
+            val_fail = row.get("mod_fail_rate")
+            rec["mod_fail_rate"] = val_fail
+            if val_fail is not None and val_fail == val_fail:
+                if val_fail >= 0.20:
+                    statuses.append("fail")
+                elif val_fail >= 0.10:
+                    statuses.append("warn")
+        if "other_mod_rate" in has:
+            rec["other_mod_rate"] = row.get("other_mod_rate")
         if "min_pairwise_corr" in has:
             rec["min_pairwise_corr"] = row.get("min_pairwise_corr")
         if row.get("low_coverage_flag"):
@@ -361,6 +371,8 @@ def _qc_rows(md: MethylData, thresholds: dict) -> tuple[list[dict], list[str]]:
         applied.append("≥10× fraction ≥ 70% pass · ≥ 50% warn")
     if "bisulfite_conversion_rate" in has:
         applied.append("conversion ≥ 99% pass · ≥ 98% warn")
+    if "mod_fail_rate" in has:
+        applied.append("ONT mod fail rate < 10% pass · < 20% warn")
     if "min_pairwise_corr" in has:
         applied.append(
             "min pairwise r is advisory (flags only cohort outliers, not the heatmap below)"
@@ -414,6 +426,24 @@ def _qc_table(md: MethylData, qc_rows: list[dict]) -> str:
             {
                 "key": "bisulfite_conversion_rate",
                 "label": "conversion",
+                "num": True,
+                "fmt": lambda v, r: _esc(_fmt_pct(v, 2)),
+            }
+        )
+    if "mod_fail_rate" in has:
+        cols.append(
+            {
+                "key": "mod_fail_rate",
+                "label": "mod fail",
+                "num": True,
+                "fmt": lambda v, r: _esc(_fmt_pct(v, 2)),
+            }
+        )
+    if "other_mod_rate" in has:
+        cols.append(
+            {
+                "key": "other_mod_rate",
+                "label": "other mod",
                 "num": True,
                 "fmt": lambda v, r: _esc(_fmt_pct(v, 2)),
             }
@@ -771,6 +801,21 @@ def _completeness(md, dmc_stats, dmr_stats) -> list[dict]:
     annotated = md.dmc is not None and "feature_type" in (
         md.dmc.columns if md.dmc is not None else []
     )
+    assay = str(md.uns.get("assay", "wgbs")).lower()
+    is_native_longread = assay in ("ont", "pacbio")
+    bs_entry = (
+        {
+            "label": "Bisulfite conversion",
+            "done": True,
+            "note": f"n/a ({assay.upper()} native modification calling)",
+        }
+        if is_native_longread and "bisulfite_conversion_rate" not in has
+        else {
+            "label": "Bisulfite conversion",
+            "done": "bisulfite_conversion_rate" in has,
+            "note": "no CHH store" if "bisulfite_conversion_rate" not in has else "",
+        }
+    )
     return [
         {"label": "Import & methylstore built", "done": bool(md.uns.get("_store_history"))},
         {
@@ -781,11 +826,7 @@ def _completeness(md, dmc_stats, dmr_stats) -> list[dict]:
         {"label": "DMR calling", "done": dmr_stats.get("available", False)},
         {"label": "Genomic annotation", "done": annotated},
         {"label": "QC metrics", "done": "global_methylation" in has},
-        {
-            "label": "Bisulfite conversion",
-            "done": "bisulfite_conversion_rate" in has,
-            "note": "no CHH store" if "bisulfite_conversion_rate" not in has else "",
-        },
+        bs_entry,
         {"label": "Sample correlation", "done": md.uns.get("qc_sample_correlation") is not None},
     ]
 

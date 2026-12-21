@@ -54,8 +54,9 @@ def qc_dashboard(
         obs.get_column("group").to_list() if "group" in obs.columns else ["sample"] * len(samples)
     )
 
-    # Panel 1: bisulfite conversion rate (if available)
+    # Panel 1: bisulfite conversion rate OR long-read mod fail rate
     ax1 = fig.add_subplot(gs[0, 0])
+    assay = str(md.uns.get("assay", "wgbs")).lower()
     if "bisulfite_conversion_rate" in obs.columns:
         vals = obs.get_column("bisulfite_conversion_rate").to_numpy()
         ax1.bar(range(len(samples)), vals, color=PALETTE.get("neutral", "#999"))
@@ -65,6 +66,18 @@ def qc_dashboard(
         ax1.set_ylim(0.98, 1.001)
         ax1.set_ylabel("Conversion rate")
         ax1.set_title("Bisulfite conversion")
+    elif "mod_fail_rate" in obs.columns:
+        vals = obs.get_column("mod_fail_rate").to_numpy()
+        ax1.bar(range(len(samples)), vals * 100.0, color=PALETTE.get("neutral", "#999"))
+        ax1.axhline(10.0, color="red", linestyle="--", lw=0.8)
+        ax1.set_xticks(range(len(samples)))
+        ax1.set_xticklabels(samples, rotation=90, fontsize=7)
+        ax1.set_ylabel("Mod fail rate (%)")
+        ax1.set_title("ONT modification call fail rate")
+    elif assay in ("ont", "pacbio"):
+        mod_label = md.uns.get("mod_code")
+        detail = f"{assay.upper()} native calling" + (f" (mod={mod_label})" if mod_label else "")
+        _empty_panel(ax1, f"no bisulfite step\n({detail})")
     else:
         _empty_panel(ax1, "conversion rate\n(qc not run with CHH store)")
 

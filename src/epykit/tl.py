@@ -381,6 +381,39 @@ def qc(
             conv.append({"sample_id": sample, "bisulfite_conversion_rate": rate})
         obs = obs.join(pl.DataFrame(conv), on="sample_id", how="left")
 
+    # Long-read bedMethyl QC summary (captured in raw manifests during ingestion)
+    lr_qc_df = md.uns.get("longread_qc")
+    if not isinstance(lr_qc_df, pl.DataFrame) or lr_qc_df.height == 0:
+        from .qc import longread_qc_report
+
+        raw_path = None
+        for entry in md.uns.get("_store_history", []):
+            if isinstance(entry, dict) and entry.get("step") == "raw":
+                raw_path = entry.get("path")
+                break
+        if raw_path:
+            lr_qc_df = longread_qc_report(str(raw_path), samples)
+            if lr_qc_df.height > 0:
+                md.uns["longread_qc"] = lr_qc_df
+    if isinstance(lr_qc_df, pl.DataFrame) and lr_qc_df.height > 0:
+        lr_rate_cols = [
+            c
+            for c in (
+                "mod_fail_rate",
+                "other_mod_rate",
+                "mismatch_rate",
+                "deletion_rate",
+                "nocall_rate",
+            )
+            if c in lr_qc_df.columns and c not in obs.columns
+        ]
+        if lr_rate_cols:
+            obs = obs.join(
+                lr_qc_df.select(["sample_id", *lr_rate_cols]),
+                on="sample_id",
+                how="left",
+            )
+
     # --- clinical QC additions ----------------------------------
     if run_sex_check:
         from .qc import sex_check as _sex_check
@@ -1083,8 +1116,6 @@ def dmr(
         min_samples_treatment = 0
     tsv, _, _, _tsv_is_auto = _resolve_auto_tsv(md, tsv, csv, default_name="dmr.tsv")
     if method == "regional_gls":
-        if design is not None or covariates or empirical_strata is not None:
-            raise NotImplementedError("regional_gls currently requires independent exchangeable samples; covariate/paired permutation designs are not yet implemented")
         if preset is not None or backend != "sequential":
             raise ValueError("regional_gls requires explicit geometry and backend='sequential'")
         if boundary_min_effect is not None and not (0 < boundary_min_effect <= min_abs_meth_diff):
@@ -1101,6 +1132,8 @@ def dmr(
             min_length=minlen_bp, min_effect=min_abs_meth_diff,
             boundary_min_effect=boundary_min_effect, n_perm=n_perm,
             seed=perm_seed, q_cutoff=min_mean_qvalue, workers=n_workers,
+            empirical_strata=empirical_strata, design=design,
+            covariates=covariates, treatment_col=treatment_col,
             selection_method="max_t" if empirical_fdr and fdr_method == "max_t" else "experimental_fdp")
         md.uns["dmr"], md.uns["dmr_candidates"], md.uns["dmr_params"] = frame, candidates, params
         if tsv is not None:
@@ -1837,3 +1870,79 @@ def annotate(
             tsv_out,
             is_auto=_tsv_is_auto,
         )
+
+
+def asm(
+    md: MethylData,
+    *,
+    donor_col: str | None = None,
+    haplotype_col: str | None = None,
+    oriented: bool = False,
+    chromosomes: list[str] | None = None,
+    canonical_only: bool = False,
+    min_coverage: int = 5,
+    window_bp: int = 500,
+    min_cpgs: int = 5,
+    max_gap: int = 500,
+    min_length: int = 50,
+    min_abs_diff: float = 0.25,
+    alpha: float = 0.05,
+    merge_gap_bp: int = 500,
+    n_perm: int = 20,
+    perm_seed: int = 42,
+    n_workers: int | None = None,
+) -> pl.DataFrame:
+    """Call Allele-Specific Methylation (ASM) regions from phased long-read data.
+
+    Stores results in ``md.uns["asm"]`` (and ``md.uns["asm_per_donor"]`` when
+    ``oriented=False`` with multiple donors). See :func:`epykit._longread.call_asm`
+    for details on unoriented read-backed phasing (``oriented=False``, default)
+    versus trio-phased paired ``regional_gls`` (``oriented=True``).
+    """
+    from ._longread import call_asm
+
+    return call_asm(
+        md,
+        donor_col=donor_col,
+        haplotype_col=haplotype_col,
+        oriented=oriented,
+        chromosomes=chromosomes,
+        canonical_only=canonical_only,
+        min_coverage=min_coverage,
+        window_bp=window_bp,
+        min_cpgs=min_cpgs,
+        max_gap=max_gap,
+        min_length=min_length,
+        min_abs_diff=min_abs_diff,
+        alpha=alpha,
+        merge_gap_bp=merge_gap_bp,
+        n_perm=n_perm,
+        perm_seed=perm_seed,
+        n_workers=n_workers,
+    )
+
+
+def compare_5mc_5hmc(
+    md_5mc: MethylData,
+    md_5hmc: MethylData,
+    regions: pl.DataFrame | None = None,
+    *,
+    min_5mc_diff: float = 0.10,
+    min_5hmc_diff: float = 0.05,
+) -> pl.DataFrame:
+    """Compare 5mC and 5hmC levels and shifts across DMRs or custom genomic regions.
+
+    Classifies each region as ``"5mc_only"``, ``"5hmc_only"``, ``"concordant"``,
+    ``"reciprocal"`` (TET oxidation signature where 5mC drops as 5hmC rises),
+    or ``"minor"``. Stores the table in ``md_5mc.uns["dmr_5mc_5hmc"]`` and
+    returns it.
+    """
+    from ._longread import compare_5mc_5hmc as _compare
+
+    return _compare(
+        md_5mc,
+        md_5hmc,
+        regions=regions,
+        min_5mc_diff=min_5mc_diff,
+        min_5hmc_diff=min_5hmc_diff,
+    )

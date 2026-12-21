@@ -35,6 +35,11 @@ The default call computes and stores:
   stores the full table in `md.uns["qc_coverage_uniformity"]`.
 - **Bisulfite conversion rate** -- Computed when `chh_context_store` is
   provided (see below).
+- **Long-read bedMethyl QC** -- For ONT `bedmethyl` inputs, `tl.qc(md)`
+  automatically joins `mod_fail_rate`, `other_mod_rate`, `mismatch_rate`,
+  `deletion_rate`, and `nocall_rate` onto `md.obs` and stores the full counts
+  table in `md.uns["longread_qc"]` (accumulated from columns 10–18 during
+  ingestion; see [Long-read QC metrics](longread.md#long-read-qc-metrics)).
 
 ## Bisulfite Conversion Rate
 

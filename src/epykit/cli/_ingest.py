@@ -25,6 +25,7 @@ def _cmd_convert(args: argparse.Namespace):
         format=args.format,
         coordinate_base=getattr(args, "coordinate_base", "auto"),
         canonical_only=getattr(args, "canonical_only", False),
+        mod_code=getattr(args, "mod_code", None),
     )
 
 
@@ -52,21 +53,33 @@ def register(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     # convert
     p_conv = sub.add_parser(
         "convert",
-        help="Convert a Bismark .cov or MethylDackel .bedGraph file to Parquet",
+        help="Convert a Bismark, MethylDackel, bedMethyl, or pb-CpG-tools file to Parquet",
     )
-    p_conv.add_argument("--input", required=True)
+    p_conv.add_argument(
+        "--input",
+        required=True,
+        help="Input file path, or ';'-separated paths to sum into one sample (e.g. hap1;hap2;ungrouped).",
+    )
     p_conv.add_argument("--sample-id", required=True)
     p_conv.add_argument("--output-dir", required=True)
     p_conv.add_argument(
         "--format",
-        choices=["bismark", "methyldackel"],
+        choices=["bismark", "methyldackel", "combined_strand_bed", "bedmethyl", "pbcpg"],
         default="bismark",
         help=(
-            "Source file format. 'bismark' (default) for .cov[.gz] files "
-            "produced by bismark_methylation_extractor / bismark2bedGraph. "
-            "'methyldackel' for .bedGraph[.gz] files produced by "
-            "MethylDackel extract -- same 6-column layout, with the leading "
-            "track header skipped automatically."
+            "Source file format. 'bismark' (default) for Bismark .cov[.gz]; "
+            "'methyldackel' for MethylDackel .bedGraph[.gz]; "
+            "'combined_strand_bed' for 12-column strand-collapsed BED; "
+            "'bedmethyl' for 18-column ONT modkit/ENCODE bedMethyl; "
+            "'pbcpg' for PacBio pb-CpG-tools 9-col (model) or 10-col (count) BED."
+        ),
+    )
+    p_conv.add_argument(
+        "--mod-code",
+        default=None,
+        help=(
+            "Modification code filter for --format bedmethyl (default 'm' for 5mC). "
+            "Use 'h' for 5hmC or 'm+h' for WGBS-equivalent total modified cytosine."
         ),
     )
     p_conv.add_argument(

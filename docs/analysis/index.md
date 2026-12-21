@@ -14,6 +14,8 @@ diagnostic dictionary).
 | [`tl.dmr()`](dmr.md) | Differentially methylated region calling (`regional_gls` default, plus `chain_merge`, `tile`, `sliding_window`) |
 | [`tl.diagnose_dmr_calling()`](dmr.md#dmr-calling-diagnostics) | Classify missed reference DMRs into actionable root-cause buckets |
 | [`tl.annotate()`](annotate.md) | Gene-feature and CpG-island annotation for DMCs and DMRs |
+| [`tl.asm()`](longread.md#haplotype-resolved-asm-calling-eptlasm) | Haplotype-resolved Allele-Specific Methylation (ASM) calling from phased ONT/PacBio data |
+| [`tl.compare_5mc_5hmc()`](longread.md#joint-5mc-5hmc-analysis) | Decompose DMRs into 5mC vs 5hmC shifts (including reciprocal TET oxidation) |
 
 ## Typical Pipeline
 
@@ -69,3 +71,6 @@ ep.tl.annotate(md, gtf="gencode.v44.gtf.gz")
 | All `regional_gls` candidate regions | `md.uns["dmr_candidates"]` | Polars DataFrame |
 | DMR parameters & provenance | `md.uns["dmr_params"]` | dict |
 | Annotation metadata | `md.uns["annotation"]` | dict |
+| Long-read bedMethyl QC summary | `md.uns["longread_qc"]` | Polars DataFrame |
+| ASM consensus / per-donor regions | `md.uns["asm"]`, `md.uns["asm_per_donor"]` | Polars DataFrame |
+| Joint 5mC vs 5hmC comparison | `md_5mc.uns["dmr_5mc_5hmc"]` | Polars DataFrame |

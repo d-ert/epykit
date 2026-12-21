@@ -1,5 +1,5 @@
 site_name: epykit
-site_description: Parquet-backed WGBS methylation analysis pipeline -- from Bismark / MethylDackel coverage to DMCs, DMRs, annotation, and shareable HTML reports.
+site_description: Parquet-backed WGBS and long-read (ONT / PacBio) methylation analysis pipeline -- ingestion, QC, DMCs, DMRs, ASM, 5mC/5hmC comparison, annotation, and interactive HTML reports.
 site_url: https://d-ert.github.io/epykit/
 site_author: Deniz Ertuğrul
 repo_url: https://github.com/d-ert/epykit
@@ -104,6 +104,8 @@ nav:
       - Read Bismark: io/read-bismark.md
       - Read MethylDackel: io/read-methyldackel.md
       - Read combined-strand BED: io/read-combined-strand-bed.md
+      - Read ONT bedMethyl: io/read-bedmethyl.md
+      - Read PacBio pb-CpG-tools: io/read-pbcpg.md
       - Read nf-core/methylseq: io/read-nfcore.md
       - Save and Load: io/load-save.md
   - Preprocessing:
@@ -118,6 +120,7 @@ nav:
       - QC: analysis/qc.md
       - DMC Calling: analysis/dmc.md
       - DMR Calling: analysis/dmr.md
+      - Long-read (ASM & 5mC/5hmC): analysis/longread.md
       - Covariate / Multi-group: analysis/covariates.md
       - Annotation: analysis/annotate.md
   - Plotting:

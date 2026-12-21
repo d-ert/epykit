@@ -1,25 +1,35 @@
-"""Bismark .cov / MethylDackel .bedGraph -> partitioned Parquet converter.
+"""Methylation call files -> partitioned Parquet methylstore converter.
+
+Supported input formats:
+
+* ``bismark``: 6-column Bismark ``.cov[.gz]`` (1-based ``start == end``,
+  auto-shifted by ``-1`` to 0-based ``pos``).
+* ``methyldackel``: 6-column MethylDackel ``.bedGraph[.gz]`` (0-based
+  half-open, 1 leading ``track`` header line).
+* ``combined_strand_bed``: 12-column strand-collapsed methylation BED
+  (0-based half-open).
+* ``bedmethyl``: 18-column Oxford Nanopore ``modkit pileup`` / ENCODE
+  bedMethyl (0-based half-open, supports pure-tab and legacy mixed
+  tab+space delimiters, optional ``modkit --header`` lines, explicit
+  ``+``/``-``/``.`` strands, and ``mod_code`` filtering including ``"m"``,
+  ``"h"``, and WGBS-equivalent ``"m+h"``).
+* ``pbcpg``: PacBio ``pb-CpG-tools`` (``aligned_bam_to_cpg_scores``) 9-column
+  ``model`` or 10-column ``count`` BED (0-based half-open, strand-combined,
+  with ``##``/``#`` metadata/header lines).
 
 Coordinate system: the internal methylstore is **0-based** (``pos`` is the
-0-based coordinate of the cytosine). Inputs differ in convention:
+0-based coordinate of the cytosine). ``convert_sample(...,
+coordinate_base="auto")`` inspects ``start``/``end`` for Bismark inputs and
+shifts 1-based rows by ``-1`` so every source lands on the same 0-based
+``pos``. Pass ``coordinate_base="one_based"`` or ``"zero_based"`` to force
+the convention.
 
-* Standard Bismark coverage (``.bismark.cov[.gz]`` from
-  ``bismark_methylation_extractor`` / ``coverage2cytosine``) is **1-based**:
-  each row is a single cytosine with ``start == end``.
-* MethylDackel ``.bedGraph`` and the 12-column combined-strand BED are
-  **0-based** half-open (``end == start + 1``).
-
-``convert_sample(..., coordinate_base="auto")`` (the default) inspects
-``start``/``end`` and shifts 1-based Bismark input by ``-1`` so every source
-lands on the same 0-based ``pos``. Pass ``coordinate_base="one_based"`` or
-``"zero_based"`` to force the convention. (Quick check: a 0-based file has
-``start == end - 1``; a 1-based file has ``start == end``.)
-
-Strand: not present in Bismark merged .cov files. When ``reference_fasta``
-is provided, strand is inferred from the reference base; without a
+Strand: for ``bedmethyl``, strand is read directly from column 6 (``+``/``-``
+or ``.`` mapped to ``*``). For formats without a strand column, passing
+``reference_fasta`` infers strand from the reference base; without a
 reference it defaults to ``*``.
 
-Streaming architecture: ``convert_sample`` projects only the 4 required input
+Streaming architecture: ``convert_sample`` projects only the required input
 columns, streams batches via Polars ``collect_batches`` (falling back to a
 single ``collect`` on Polars <1.34), detects contiguous chromosome runs via
 ``chrom.rle()``, filters non-canonical contigs before buffering when
@@ -29,11 +39,12 @@ Zstd Parquet writing on background threads with decompression.
 
 from __future__ import annotations
 
+import gzip
 import logging
 import shutil
 import tempfile
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +58,9 @@ from ._chroms import filter_canonical_logged, is_canonical_chrom
 from ._convert_kernels import (
     _check_sorted_and_merge_needed,
     _collapse_and_pair_sorted_cpgs,
+    _collapse_duplicate_positions,
+    _collapse_multi_mod_rows,
+    _collapse_pos_strand_sum,
     _infer_strand_from_seq,
     _merge_strand_labeled_cpgs,
     _warmup_kernels,
@@ -84,6 +98,73 @@ _FORMAT_SKIP_ROWS: dict[str, int] = {
     # 12-col methylation BED (strand-collapsed CpG dyad summary)
     # Layout: chrom, start, end, fwd_M, fwd_T, fwd_%, rev_M, rev_T, rev_%, M, T, %
     "combined_strand_bed": 0,
+    # 18-col ONT modkit / ENCODE bedMethyl (header/delimiter sniffed dynamically)
+    "bedmethyl": 0,
+    # 9-col (model) or 10-col (count) PacBio pb-CpG-tools BED (headers sniffed dynamically)
+    "pbcpg": 0,
+}
+
+# Formats whose unlabelled sites are already strand-combined and must NOT
+# undergo heuristic (p, p + 1) CpG dyad pairing when strand is '*'.
+_PRECOMBINED_NO_HEURISTIC_FORMATS = frozenset({"bedmethyl", "pbcpg"})
+
+_BEDMETHYL_TAB_SCHEMA: dict[str, type[pl.DataType]] = {
+    "chrom": pl.Utf8,
+    "start": pl.Int32,
+    "end": pl.Utf8,
+    "mod_code": pl.Utf8,
+    "score": pl.Utf8,
+    "strand": pl.Utf8,
+    "thick_start": pl.Utf8,
+    "thick_end": pl.Utf8,
+    "item_rgb": pl.Utf8,
+    "Nvalid_cov": pl.Int32,
+    "percent_modified": pl.Utf8,
+    "Nmod": pl.Int32,
+    "Ncanonical": pl.Int32,
+    "Nother_mod": pl.Int32,
+    "Ndelete": pl.Int32,
+    "Nfail": pl.Int32,
+    "Ndiff": pl.Int32,
+    "Nnocall": pl.Int32,
+}
+
+_BEDMETHYL_MIXED_SCHEMA: dict[str, type[pl.DataType]] = {
+    "chrom": pl.Utf8,
+    "start": pl.Int32,
+    "end": pl.Utf8,
+    "mod_code": pl.Utf8,
+    "score": pl.Utf8,
+    "strand": pl.Utf8,
+    "thick_start": pl.Utf8,
+    "thick_end": pl.Utf8,
+    "item_rgb": pl.Utf8,
+    "rest": pl.Utf8,
+}
+
+_PBCPG_MODEL_SCHEMA: dict[str, type[pl.DataType]] = {
+    "chrom": pl.Utf8,
+    "start": pl.Int32,
+    "end": pl.Utf8,
+    "mod_score": pl.Utf8,
+    "type": pl.Utf8,
+    "cov": pl.Int32,
+    "est_mod_count": pl.Float64,
+    "est_unmod_count": pl.Float64,
+    "discretized_mod_score": pl.Utf8,
+}
+
+_PBCPG_COUNT_SCHEMA: dict[str, type[pl.DataType]] = {
+    "chrom": pl.Utf8,
+    "start": pl.Int32,
+    "end": pl.Utf8,
+    "mod_score": pl.Utf8,
+    "type": pl.Utf8,
+    "cov": pl.Int32,
+    "modified_site_count": pl.Int32,
+    "unmodified_site_count": pl.Int32,
+    "average_mod_score": pl.Utf8,
+    "average_unmod_score": pl.Utf8,
 }
 
 
@@ -128,6 +209,7 @@ _STRAND_UTF8_TO_U8: dict[str, int] = {
     "+": ord("+"),
     "-": ord("-"),
     "*": ord("*"),
+    ".": ord("*"),
 }
 
 # Soft row ceiling for deferred buffers on adversarial interleaved files
@@ -141,7 +223,7 @@ _DEFERRED_ROW_LIMIT = 4_000_000
 @dataclass(frozen=True)
 class _SampleManifest:
     sample_name: str
-    source: dict[str, object]
+    source: dict[str, object] | list[dict[str, object]]
     chroms: list[str]
     row_group_size: int
     format: str = "bismark"
@@ -149,6 +231,74 @@ class _SampleManifest:
     resolved_coordinate_base: str = "zero_based"  # convention actually applied
     canonical_only: bool = False  # ingestion filter that shaped the partition set
     merge_strands: bool = True  # whether CpG dyads were merged at conversion time
+    mod_code: str | None = None  # bedMethyl modification code filter (e.g. 'm', 'h', 'm+h')
+    longread_qc: dict[str, object] | None = None  # bedMethyl cols 10-18 QC totals & rates
+
+
+def _finalize_longread_qc(counts: dict[str, int]) -> dict[str, object] | None:
+    """Compute derived bedMethyl QC rates from accumulated raw column sums."""
+    if not counts or counts.get("n_rows", 0) <= 0:
+        return None
+    n_valid = int(counts.get("n_valid_cov", 0))
+    n_mod = int(counts.get("n_mod", 0))
+    n_can = int(counts.get("n_canonical", 0))
+    n_other = int(counts.get("n_other_mod", 0))
+    n_del = int(counts.get("n_delete", 0))
+    n_fail = int(counts.get("n_fail", 0))
+    n_diff = int(counts.get("n_diff", 0))
+    n_nocall = int(counts.get("n_nocall", 0))
+    fail_denom = n_valid + n_fail
+    base_denom = n_valid + n_diff + n_del
+    nocall_denom = n_valid + n_nocall
+    return {
+        "n_rows": int(counts["n_rows"]),
+        "n_valid_cov": n_valid,
+        "n_mod": n_mod,
+        "n_canonical": n_can,
+        "n_other_mod": n_other,
+        "n_delete": n_del,
+        "n_fail": n_fail,
+        "n_diff": n_diff,
+        "n_nocall": n_nocall,
+        "mod_fail_rate": float(n_fail / fail_denom) if fail_denom > 0 else float("nan"),
+        "other_mod_rate": float(n_other / n_valid) if n_valid > 0 else float("nan"),
+        "mismatch_rate": float(n_diff / base_denom) if base_denom > 0 else float("nan"),
+        "deletion_rate": float(n_del / base_denom) if base_denom > 0 else float("nan"),
+        "nocall_rate": float(n_nocall / nocall_denom) if nocall_denom > 0 else float("nan"),
+    }
+
+
+def _accumulate_bedmethyl_qc(
+    batch: pl.DataFrame,
+    canonical_only: bool,
+    qc_counts: dict[str, int],
+) -> None:
+    """Sum bedMethyl QC columns (cols 10-18) on the current batch into ``qc_counts``."""
+    if "_qc_fail" not in batch.columns:
+        return
+    sub = batch
+    if "_qc_keep" in sub.columns:
+        sub = sub.filter(pl.col("_qc_keep"))
+    if canonical_only and sub.height > 0:
+        chroms = sub["chrom"].unique().to_list()
+        keep_chroms = [c for c in chroms if is_canonical_chrom(c)]
+        if len(keep_chroms) < len(chroms):
+            sub = sub.filter(pl.col("chrom").is_in(keep_chroms))
+    if sub.height == 0:
+        return
+    qc_counts["n_rows"] = qc_counts.get("n_rows", 0) + sub.height
+    for dst, src in (
+        ("n_valid_cov", "_qc_valid_cov"),
+        ("n_mod", "N_meth"),
+        ("n_canonical", "_qc_canonical"),
+        ("n_other_mod", "_qc_other_mod"),
+        ("n_delete", "_qc_delete"),
+        ("n_fail", "_qc_fail"),
+        ("n_diff", "_qc_diff"),
+        ("n_nocall", "_qc_nocall"),
+    ):
+        val = sub[src].sum()
+        qc_counts[dst] = qc_counts.get(dst, 0) + (int(val) if val is not None else 0)
 
 
 _file_signature = _cache.file_signature
@@ -159,12 +309,57 @@ _expected_chrom_dirs = _cache.expected_chrom_dirs
 _sample_is_complete = _cache.sample_is_complete
 
 
+def _normalize_input_paths(input_path: str | Path | Sequence[str | Path]) -> list[Path]:
+    """Normalise a single path, semicolon-separated paths, or path sequence.
+
+    Semicolon-separated paths (e.g. ``"hap1.bedmethyl.gz;hap2.bedmethyl.gz;ungrouped.bedmethyl.gz"``)
+    are split whenever ``";"`` appears and the literal string is not an existing path.
+    """
+    if isinstance(input_path, (str, Path)):
+        raw = str(input_path)
+        if ";" in raw and not Path(raw).exists():
+            paths = [Path(part.strip()) for part in raw.split(";") if part.strip()]
+        else:
+            paths = [Path(raw)] if raw.strip() else []
+    else:
+        paths = [Path(p) for p in input_path]
+    if not paths:
+        raise ValueError("input_path must contain at least one file path")
+    return paths
+
+
+def _source_signature(paths: list[Path]) -> dict[str, object] | list[dict[str, object]]:
+    """Build manifest source signature (single dict for 1 file, list for multi-file)."""
+    if len(paths) == 1:
+        return _file_signature(paths[0])
+    return [_file_signature(p) for p in paths]
+
+
+def _normalize_mod_code(format: str, mod_code: str | None) -> tuple[str | None, list[str]]:
+    """Validate and normalise ``mod_code`` for the given ``format``."""
+    if format != "bedmethyl":
+        if mod_code is not None:
+            raise ValueError(
+                f"mod_code={mod_code!r} is only supported for format='bedmethyl', got format={format!r}"
+            )
+        return None, []
+    effective = "m" if mod_code is None else mod_code.strip()
+    codes = [c.strip() for c in effective.split("+") if c.strip()]
+    if not codes:
+        raise ValueError(
+            f"mod_code must be a non-empty modification code (e.g. 'm', 'h', 'm+h'), got {mod_code!r}"
+        )
+    # Canonicalise whitespace around '+' (e.g. 'm + h' -> 'm+h') while preserving order
+    canonical = "+".join(dict.fromkeys(codes))
+    return canonical, list(dict.fromkeys(codes))
+
+
 def _manifest_path(sample_dir: Path) -> Path:
     return sample_dir / RAW_MANIFEST_NAME
 
 
 def _manifest_payload(manifest: _SampleManifest) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "manifest_version": _MANIFEST_VERSION,
         "sample_name": manifest.sample_name,
         "source": manifest.source,
@@ -176,16 +371,22 @@ def _manifest_payload(manifest: _SampleManifest) -> dict[str, object]:
         "canonical_only": manifest.canonical_only,
         "merge_strands": manifest.merge_strands,
     }
+    if manifest.mod_code is not None:
+        payload["mod_code"] = manifest.mod_code
+    if manifest.longread_qc is not None:
+        payload["longread_qc"] = manifest.longread_qc
+    return payload
 
 
 def _can_reuse_sample(
-    input_path: Path,
+    input_path: str | Path | Sequence[str | Path],
     sample_dir: Path,
     row_group_size: int,
     format: str = "bismark",
     coordinate_base: str = "auto",
     canonical_only: bool = False,
     merge_strands: bool = True,
+    mod_code: str | None = None,
 ) -> bool:
     manifest = _load_json(_manifest_path(sample_dir))
     if not manifest:
@@ -205,7 +406,8 @@ def _can_reuse_sample(
     # always converted with merge_strands=True (the previous hard-coded value).
     if bool(manifest.get("merge_strands", True)) != merge_strands:
         return False
-    if manifest.get("source") != _file_signature(input_path):
+    paths = _normalize_input_paths(input_path)
+    if manifest.get("source") != _source_signature(paths):
         return False
     if manifest.get("row_group_size") != row_group_size:
         return False
@@ -213,6 +415,9 @@ def _can_reuse_sample(
     # default "bismark" preserves cache compatibility for stores converted
     # before the format key existed.
     if manifest.get("format", "bismark") != format:
+        return False
+    expected_mod_code, _ = _normalize_mod_code(format, mod_code)
+    if manifest.get("mod_code") != expected_mod_code:
         return False
     chroms = manifest.get("chroms")
     if not isinstance(chroms, list) or not all(isinstance(c, str) for c in chroms):
@@ -594,6 +799,7 @@ class _ChromFlushResult:
     n_paired: int = 0
     n_unpaired_plus: int = 0
     n_unpaired_minus: int = 0
+    has_minus: bool = False
 
 
 def _iter_batches(lf: pl.LazyFrame, chunk_size: int) -> Iterator[pl.DataFrame]:
@@ -606,17 +812,356 @@ def _iter_batches(lf: pl.LazyFrame, chunk_size: int) -> Iterator[pl.DataFrame]:
             yield df
 
 
+def _open_text_auto(path: Path):
+    """Open plain or gzip/bgzip text files based on gzip magic bytes."""
+    with open(path, "rb") as raw:
+        magic = raw.read(2)
+    if magic == b"\x1f\x8b":
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    return open(path, encoding="utf-8", errors="replace")
+
+
+def _is_int_token(token: str) -> bool:
+    if not token:
+        return False
+    if token[0] in "+-":
+        return token[1:].isdigit()
+    return token.isdigit()
+
+
+def _sniff_bedmethyl(path: Path) -> tuple[int, str, int]:
+    """Sniff leading header rows, delimiter layout, and column count of bedMethyl.
+
+    Returns ``(skip_rows, layout, n_cols)`` where ``layout`` is one of:
+
+    * ``"empty"``: file has no data rows
+    * ``"tab"``: 18+ tab-separated columns (modern ``modkit`` / ``--only-tabs``)
+    * ``"mixed"``: 9 tab-separated BED9 columns + space-separated tail in col 10
+      (legacy default ``modkit pileup`` output)
+    * ``"space"``: 18+ whitespace-separated columns
+    """
+    skip_rows = 0
+    with _open_text_auto(path) as fh:
+        for line in fh:
+            stripped = line.strip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or stripped.startswith("track ")
+                or stripped.startswith("track\t")
+                or stripped.startswith("browser ")
+                or stripped.startswith("browser\t")
+            ):
+                skip_rows += 1
+                continue
+
+            tab_parts = line.rstrip("\r\n").split("\t")
+            # Skip optional header line (e.g. `modkit pileup --header`)
+            if len(tab_parts) >= 2 and not _is_int_token(tab_parts[1]):
+                skip_rows += 1
+                continue
+            if len(tab_parts) == 1:
+                ws_parts = stripped.split()
+                if len(ws_parts) >= 2 and not _is_int_token(ws_parts[1]):
+                    skip_rows += 1
+                    continue
+                if len(ws_parts) >= 18:
+                    return skip_rows, "space", len(ws_parts)
+                raise ValueError(
+                    f"Unsupported bedMethyl layout in {path}: expected 18 columns "
+                    f"(tab-delimited or legacy modkit 9-tab + 9-space), got {len(ws_parts)} fields."
+                )
+
+            if len(tab_parts) >= 18:
+                return skip_rows, "tab", len(tab_parts)
+            if len(tab_parts) == 10 and len(tab_parts[9].split()) >= 9:
+                return skip_rows, "mixed", 10
+            raise ValueError(
+                f"Unsupported bedMethyl layout in {path}: expected 18 columns "
+                f"(tab-delimited or legacy modkit 9-tab + 9-space), got {len(tab_parts)} "
+                f"tab-separated fields."
+            )
+    return skip_rows, "empty", 0
+
+
+def _sniff_pbcpg(path: Path) -> tuple[int, int]:
+    """Sniff leading comment/header rows and column count of a pb-CpG-tools BED.
+
+    Returns ``(skip_rows, n_cols)`` where ``n_cols`` is 0 (empty), 9
+    (``--pileup-mode model``), or 10 (``--pileup-mode count``).
+    """
+    skip_rows = 0
+    with _open_text_auto(path) as fh:
+        for line in fh:
+            stripped = line.strip()
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or stripped.startswith("track ")
+                or stripped.startswith("track\t")
+                or stripped.startswith("browser ")
+                or stripped.startswith("browser\t")
+            ):
+                skip_rows += 1
+                continue
+            tab_parts = line.rstrip("\r\n").split("\t")
+            if len(tab_parts) >= 2 and not _is_int_token(tab_parts[1]):
+                skip_rows += 1
+                continue
+            if len(tab_parts) not in (9, 10):
+                raise ValueError(
+                    f"Unsupported pb-CpG-tools BED layout in {path}: expected 9 columns "
+                    f"(model mode) or 10 columns (count mode), got {len(tab_parts)}."
+                )
+            return skip_rows, len(tab_parts)
+    return skip_rows, 0
+
+
+def _build_bedmethyl_lazyframe(
+    input_path: Path,
+    mod_codes: list[str],
+) -> tuple[pl.LazyFrame, bool]:
+    """Build a projected LazyFrame for 18-column ``modkit`` bedMethyl input.
+
+    Returns ``(lf, is_multi_mod)`` with columns:
+    ``(chrom, pos, strand, N_meth, N_unmeth)`` for single ``mod_code``, or
+    ``(chrom, pos, strand, N_meth, N_cov)`` for multi-code (e.g. ``"m+h"``)
+    where ``N_cov`` carries ``Nvalid_cov`` for exact per-site collapsing.
+    """
+    is_multi_mod = len(mod_codes) > 1
+    skip_rows, layout, n_cols = _sniff_bedmethyl(input_path)
+    if layout == "empty":
+        empty = pl.DataFrame(
+            schema={
+                "chrom": pl.Utf8,
+                "pos": pl.Int32,
+                "strand": pl.Utf8,
+                "N_meth": pl.Int32,
+                "N_unmeth": pl.Int32,
+            }
+        ).lazy()
+        return empty, is_multi_mod
+
+    mod_filter = (
+        pl.col("mod_code").is_in(mod_codes)
+        if is_multi_mod
+        else (pl.col("mod_code") == mod_codes[0])
+    )
+
+    if layout == "tab":
+        schema = dict(_BEDMETHYL_TAB_SCHEMA)
+        for idx in range(18, n_cols):
+            schema[f"_extra_{idx}"] = pl.Utf8
+        raw_lf = pl.scan_csv(
+            str(input_path),
+            separator="\t",
+            has_header=False,
+            skip_rows=skip_rows,
+            schema=schema,
+            raise_if_empty=False,
+        )
+        filtered = raw_lf.filter(mod_filter & (pl.col("Nvalid_cov") > 0))
+        second_expr = (
+            pl.col("Nvalid_cov").alias("N_unmeth")
+            if is_multi_mod
+            else (pl.col("Nvalid_cov") - pl.col("Nmod")).clip(lower_bound=0).cast(pl.Int32).alias("N_unmeth")
+        )
+        qc_exprs: list[pl.Expr] = [
+            pl.col("Nvalid_cov").alias("_qc_valid_cov"),
+            pl.col("Ncanonical").alias("_qc_canonical"),
+            pl.col("Nother_mod").alias("_qc_other_mod"),
+            pl.col("Ndelete").alias("_qc_delete"),
+            pl.col("Nfail").alias("_qc_fail"),
+            pl.col("Ndiff").alias("_qc_diff"),
+            pl.col("Nnocall").alias("_qc_nocall"),
+        ]
+        if is_multi_mod:
+            qc_exprs.append((pl.col("mod_code") == mod_codes[0]).alias("_qc_keep"))
+        lf = filtered.select(
+            [
+                pl.col("chrom"),
+                pl.col("start").alias("pos"),
+                pl.col("strand"),
+                pl.col("Nmod").alias("N_meth"),
+                second_expr,
+                *qc_exprs,
+            ]
+        )
+        return lf, is_multi_mod
+
+    if layout == "mixed":
+        raw_lf = pl.scan_csv(
+            str(input_path),
+            separator="\t",
+            has_header=False,
+            skip_rows=skip_rows,
+            schema=_BEDMETHYL_MIXED_SCHEMA,
+            raise_if_empty=False,
+        )
+        tokens = pl.col("rest").str.strip_chars().str.replace_all(r" +", " ").str.split(" ")
+        parsed = raw_lf.filter(mod_filter).select(
+            [
+                pl.col("chrom"),
+                pl.col("start").alias("pos"),
+                pl.col("strand"),
+                pl.col("mod_code"),
+                tokens.list.get(0).cast(pl.Int32).alias("Nvalid_cov"),
+                tokens.list.get(2).cast(pl.Int32).alias("Nmod"),
+                tokens.list.get(3).cast(pl.Int32).alias("Ncanonical"),
+                tokens.list.get(4).cast(pl.Int32).alias("Nother_mod"),
+                tokens.list.get(5).cast(pl.Int32).alias("Ndelete"),
+                tokens.list.get(6).cast(pl.Int32).alias("Nfail"),
+                tokens.list.get(7).cast(pl.Int32).alias("Ndiff"),
+                tokens.list.get(8).cast(pl.Int32).alias("Nnocall"),
+            ]
+        ).filter(pl.col("Nvalid_cov") > 0)
+        second_expr = (
+            pl.col("Nvalid_cov").alias("N_unmeth")
+            if is_multi_mod
+            else (pl.col("Nvalid_cov") - pl.col("Nmod")).clip(lower_bound=0).cast(pl.Int32).alias("N_unmeth")
+        )
+        qc_exprs = [
+            pl.col("Nvalid_cov").alias("_qc_valid_cov"),
+            pl.col("Ncanonical").alias("_qc_canonical"),
+            pl.col("Nother_mod").alias("_qc_other_mod"),
+            pl.col("Ndelete").alias("_qc_delete"),
+            pl.col("Nfail").alias("_qc_fail"),
+            pl.col("Ndiff").alias("_qc_diff"),
+            pl.col("Nnocall").alias("_qc_nocall"),
+        ]
+        if is_multi_mod:
+            qc_exprs.append((pl.col("mod_code") == mod_codes[0]).alias("_qc_keep"))
+        lf = parsed.select(
+            [
+                pl.col("chrom"),
+                pl.col("pos"),
+                pl.col("strand"),
+                pl.col("Nmod").alias("N_meth"),
+                second_expr,
+                *qc_exprs,
+            ]
+        )
+        return lf, is_multi_mod
+
+    # Pure space-delimited 18+ column file
+    schema = dict(_BEDMETHYL_TAB_SCHEMA)
+    for idx in range(18, n_cols):
+        schema[f"_extra_{idx}"] = pl.Utf8
+    raw_lf = pl.scan_csv(
+        str(input_path),
+        separator=" ",
+        has_header=False,
+        skip_rows=skip_rows,
+        schema=schema,
+        raise_if_empty=False,
+    )
+    filtered = raw_lf.filter(mod_filter & (pl.col("Nvalid_cov") > 0))
+    second_expr = (
+        pl.col("Nvalid_cov").alias("N_unmeth")
+        if is_multi_mod
+        else (pl.col("Nvalid_cov") - pl.col("Nmod")).clip(lower_bound=0).cast(pl.Int32).alias("N_unmeth")
+    )
+    qc_exprs = [
+        pl.col("Nvalid_cov").alias("_qc_valid_cov"),
+        pl.col("Ncanonical").alias("_qc_canonical"),
+        pl.col("Nother_mod").alias("_qc_other_mod"),
+        pl.col("Ndelete").alias("_qc_delete"),
+        pl.col("Nfail").alias("_qc_fail"),
+        pl.col("Ndiff").alias("_qc_diff"),
+        pl.col("Nnocall").alias("_qc_nocall"),
+    ]
+    if is_multi_mod:
+        qc_exprs.append((pl.col("mod_code") == mod_codes[0]).alias("_qc_keep"))
+    lf = filtered.select(
+        [
+            pl.col("chrom"),
+            pl.col("start").alias("pos"),
+            pl.col("strand"),
+            pl.col("Nmod").alias("N_meth"),
+            second_expr,
+            *qc_exprs,
+        ]
+    )
+    return lf, is_multi_mod
+
+
+def _build_pbcpg_lazyframe(input_path: Path) -> pl.LazyFrame:
+    """Build a 4-column projected LazyFrame for PacBio ``pb-CpG-tools`` BED."""
+    skip_rows, n_cols = _sniff_pbcpg(input_path)
+    if n_cols == 0:
+        return pl.DataFrame(
+            schema={
+                "chrom": pl.Utf8,
+                "pos": pl.Int32,
+                "N_meth": pl.Int32,
+                "N_unmeth": pl.Int32,
+            }
+        ).lazy()
+
+    if n_cols == 10:
+        raw_lf = pl.scan_csv(
+            str(input_path),
+            separator="\t",
+            has_header=False,
+            skip_rows=skip_rows,
+            schema=_PBCPG_COUNT_SCHEMA,
+            raise_if_empty=False,
+        )
+        return raw_lf.select(
+            [
+                pl.col("chrom"),
+                pl.col("start").alias("pos"),
+                pl.col("modified_site_count").alias("N_meth"),
+                pl.col("unmodified_site_count").alias("N_unmeth"),
+            ]
+        ).filter((pl.col("N_meth") + pl.col("N_unmeth")) > 0)
+
+    raw_lf = pl.scan_csv(
+        str(input_path),
+        separator="\t",
+        has_header=False,
+        skip_rows=skip_rows,
+        schema=_PBCPG_MODEL_SCHEMA,
+        raise_if_empty=False,
+    )
+    return raw_lf.select(
+        [
+            pl.col("chrom"),
+            pl.col("start").alias("pos"),
+            pl.col("est_mod_count").round(0).cast(pl.Int32).alias("N_meth"),
+            pl.col("est_unmod_count").round(0).cast(pl.Int32).alias("N_unmeth"),
+        ]
+    ).filter((pl.col("N_meth") + pl.col("N_unmeth")) > 0)
+
+
 def _build_projected_lazyframe(
     input_path: Path,
     format: str,
     coordinate_base: str,
-) -> tuple[pl.LazyFrame, str]:
-    """Build a 4-column projected LazyFrame ``(chrom, pos, N_meth, N_unmeth)``.
+    mod_codes: list[str] | None = None,
+) -> tuple[pl.LazyFrame, str, bool, bool]:
+    """Build a projected LazyFrame for streaming conversion.
 
-    Skips unused columns (``end``, ``methyl_percent``, and the per-strand
-    triplets in ``combined_strand_bed``) so Polars never parses unused floats.
+    Returns ``(lf, resolved_base, has_input_strand, is_multi_mod)``.
+    Skips unused columns so Polars never parses unused floats or metadata.
     """
     skip_rows = _FORMAT_SKIP_ROWS[format]
+    if format == "bedmethyl":
+        resolved_base = "one_based" if coordinate_base == "one_based" else "zero_based"
+        offset = -1 if resolved_base == "one_based" else 0
+        lf, is_multi_mod = _build_bedmethyl_lazyframe(input_path, mod_codes or ["m"])
+        if offset != 0:
+            lf = lf.with_columns((pl.col("pos") + offset).cast(pl.Int32).alias("pos"))
+        return lf, resolved_base, True, is_multi_mod
+
+    if format == "pbcpg":
+        resolved_base = "one_based" if coordinate_base == "one_based" else "zero_based"
+        offset = -1 if resolved_base == "one_based" else 0
+        lf = _build_pbcpg_lazyframe(input_path)
+        if offset != 0:
+            lf = lf.with_columns((pl.col("pos") + offset).cast(pl.Int32).alias("pos"))
+        return lf, resolved_base, False, False
+
     if format == "combined_strand_bed":
         resolved_base = "zero_based"
         raw_lf = pl.scan_csv(
@@ -635,7 +1180,7 @@ def _build_projected_lazyframe(
                 (pl.col("T") - pl.col("M")).cast(pl.Int32).alias("N_unmeth"),
             ]
         )
-        return lf, resolved_base
+        return lf, resolved_base, False, False
 
     raw_lf = pl.scan_csv(
         str(input_path),
@@ -655,7 +1200,7 @@ def _build_projected_lazyframe(
             pl.col("N_unmeth"),
         ]
     )
-    return lf, resolved_base
+    return lf, resolved_base, False, False
 
 
 def _flush_chrom_arrays(
@@ -663,6 +1208,7 @@ def _flush_chrom_arrays(
     p_chunks: list[np.ndarray],
     m_chunks: list[np.ndarray],
     u_chunks: list[np.ndarray],
+    s_chunks: list[np.ndarray] | None = None,
     *,
     sample_name: str,
     context: str,
@@ -672,6 +1218,9 @@ def _flush_chrom_arrays(
     fasta_lock: threading.Lock | None,
     temp_sample_dir: Path,
     prior_future: Future[_ChromFlushResult] | None,
+    is_multi_mod: bool = False,
+    allow_positional_dyad_merge: bool = True,
+    defer_strand_merge: bool = False,
 ) -> _ChromFlushResult:
     """Process one chromosome's accumulated arrays and write ``part-0.parquet``.
 
@@ -682,15 +1231,21 @@ def _flush_chrom_arrays(
     part_dir = temp_sample_dir / f"chrom={chrom}"
     part_path = part_dir / "part-0.parquet"
     prior_strand_u8: np.ndarray | None = None
+    has_input_strand = s_chunks is not None
 
     if prior_future is not None:
         prior_future.result()
-        cols = ["pos", "strand", "N_meth", "N_unmeth"] if fasta is not None else ["pos", "N_meth", "N_unmeth"]
+        need_strand = has_input_strand or (fasta is not None)
+        u_col = "coverage" if is_multi_mod else "N_unmeth"
+        cols = ["pos", "strand", "N_meth", u_col] if need_strand else ["pos", "N_meth", u_col]
         prev = pl.read_parquet(str(part_path), columns=cols)
         p_chunks = [prev["pos"].to_numpy().astype(np.int32, copy=False), *p_chunks]
         m_chunks = [prev["N_meth"].to_numpy().astype(np.int32, copy=False), *m_chunks]
-        u_chunks = [prev["N_unmeth"].to_numpy().astype(np.int32, copy=False), *u_chunks]
-        if fasta is not None:
+        u_chunks = [prev[u_col].to_numpy().astype(np.int32, copy=False), *u_chunks]
+        if has_input_strand:
+            assert s_chunks is not None
+            s_chunks = [_strand_series_to_u8(prev["strand"]), *s_chunks]
+        elif fasta is not None:
             prior_strand_u8 = _strand_series_to_u8(prev["strand"])
 
     p = p_chunks[0] if len(p_chunks) == 1 else np.concatenate(p_chunks)
@@ -704,7 +1259,53 @@ def _flush_chrom_arrays(
     m = np.ascontiguousarray(m, dtype=np.int32)
     u = np.ascontiguousarray(u, dtype=np.int32)
 
-    if fasta is None:
+    if has_input_strand:
+        assert s_chunks is not None
+        strand_u8 = s_chunks[0] if len(s_chunks) == 1 else np.concatenate(s_chunks)
+        strand_u8 = np.ascontiguousarray(strand_u8, dtype=np.uint8)
+
+        if is_multi_mod:
+            # Sort by (pos, strand) so identical (pos, strand) mod rows are contiguous.
+            is_sorted, _ = _check_sorted_and_merge_needed(p)
+            if not is_sorted or (
+                len(p) > 1 and bool(np.any((p[1:] == p[:-1]) & (strand_u8[1:] < strand_u8[:-1])))
+            ):
+                order = np.lexsort((strand_u8, p))
+                p = p[order]
+                strand_u8 = strand_u8[order]
+                m = m[order]
+                u = u[order]
+            p, strand_u8, m, u = _collapse_multi_mod_rows(p, strand_u8, m, u)
+        else:
+            is_sorted, needs_merge = _check_sorted_and_merge_needed(p)
+            if not is_sorted:
+                order = np.argsort(p, kind="stable")
+                p = p[order]
+                strand_u8 = strand_u8[order]
+                m = m[order]
+                u = u[order]
+            elif merge_strands and needs_merge and not bool(np.any(strand_u8 == ord("-"))):
+                # Collapse exact duplicates only (never heuristic (p, p + 1) pairing)
+                # when all rows share the same strand (e.g. '*' from --combine-strands).
+                if bool(np.all(strand_u8 == strand_u8[0])):
+                    first_strand = strand_u8[0]
+                    p, m, u = _collapse_duplicate_positions(p, m, u)
+                    strand_u8 = np.full(len(p), first_strand, dtype=np.uint8)
+
+        n_minus = int(np.count_nonzero(strand_u8 == ord("-")))
+        if merge_strands and n_minus > 0 and not defer_strand_merge:
+            p, m, u, n_p, n_up, n_um = _merge_strand_labeled_cpgs(p, strand_u8, m, u)
+            strand_col = pl.repeat("+", len(p), dtype=pl.Utf8, eager=True)
+            stats = _ChromFlushResult(
+                n_paired=n_p,
+                n_unpaired_plus=n_up,
+                n_unpaired_minus=n_um,
+                has_minus=True,
+            )
+        else:
+            strand_col = _strand_u8_to_series(strand_u8)
+            stats = _ChromFlushResult(has_minus=n_minus > 0)
+    elif fasta is None:
         is_sorted, needs_merge = _check_sorted_and_merge_needed(p)
         if not is_sorted:
             order = np.argsort(p, kind="stable")
@@ -713,7 +1314,10 @@ def _flush_chrom_arrays(
             u = u[order]
         n_paired = 0
         if merge_strands and needs_merge:
-            p, m, u, n_paired = _collapse_and_pair_sorted_cpgs(p, m, u)
+            if allow_positional_dyad_merge:
+                p, m, u, n_paired = _collapse_and_pair_sorted_cpgs(p, m, u)
+            else:
+                p, m, u = _collapse_duplicate_positions(p, m, u)
         strand_col = pl.repeat("*", len(p), dtype=pl.Utf8, eager=True)
         stats = _ChromFlushResult(n_paired=n_paired)
     else:
@@ -772,11 +1376,261 @@ def _flush_chrom_arrays(
     return stats
 
 
+def _finalize_chrom_strand_merge(
+    chrom: str,
+    *,
+    sample_name: str,
+    context: str,
+    row_group_size: int,
+    temp_sample_dir: Path,
+) -> _ChromFlushResult:
+    """Merge ``+`` and ``-`` strands on a staged multi-mod chromosome partition."""
+    part_path = temp_sample_dir / f"chrom={chrom}" / "part-0.parquet"
+    df = pl.read_parquet(str(part_path), columns=["pos", "strand", "N_meth", "N_unmeth"])
+    if df.is_empty():
+        return _ChromFlushResult()
+    p = np.ascontiguousarray(df["pos"].to_numpy(), dtype=np.int32)
+    m = np.ascontiguousarray(df["N_meth"].to_numpy(), dtype=np.int32)
+    u = np.ascontiguousarray(df["N_unmeth"].to_numpy(), dtype=np.int32)
+    strand_u8 = np.ascontiguousarray(_strand_series_to_u8(df["strand"]), dtype=np.uint8)
+    is_sorted, _ = _check_sorted_and_merge_needed(p)
+    if not is_sorted:
+        order = np.argsort(p, kind="stable")
+        p = p[order]
+        m = m[order]
+        u = u[order]
+        strand_u8 = strand_u8[order]
+    p, m, u, n_p, n_up, n_um = _merge_strand_labeled_cpgs(p, strand_u8, m, u)
+    if len(p) == 0:
+        return _ChromFlushResult()
+    cov = m + u
+    n = len(p)
+    sub = pl.DataFrame(
+        {
+            "chrom": pl.repeat(chrom, n, dtype=pl.Utf8, eager=True),
+            "pos": pl.Series("pos", p, dtype=pl.Int32),
+            "strand": pl.repeat("+", n, dtype=pl.Utf8, eager=True),
+            "context": pl.repeat(context, n, dtype=pl.Utf8, eager=True),
+            "N_meth": pl.Series("N_meth", m, dtype=pl.Int32),
+            "N_unmeth": pl.Series("N_unmeth", u, dtype=pl.Int32),
+            "coverage": pl.Series("coverage", cov, dtype=pl.Int32),
+            "sample": pl.repeat(sample_name, n, dtype=pl.Utf8, eager=True),
+        }
+    )
+    sub.write_parquet(
+        str(part_path),
+        compression="zstd",
+        row_group_size=row_group_size,
+    )
+    return _ChromFlushResult(
+        n_paired=n_p,
+        n_unpaired_plus=n_up,
+        n_unpaired_minus=n_um,
+        has_minus=True,
+    )
+
+
+def _merge_multi_part_chrom(
+    chrom: str,
+    part_paths: list[Path],
+    *,
+    sample_name: str,
+    context: str,
+    row_group_size: int,
+    merge_strands: bool,
+    allow_positional_dyad_merge: bool,
+    used_strand_labeled: bool,
+    temp_sample_dir: Path,
+) -> _ChromFlushResult:
+    """Sum counts across multiple disjoint input parts for one chromosome."""
+    p_list: list[np.ndarray] = []
+    s_list: list[np.ndarray] = []
+    m_list: list[np.ndarray] = []
+    u_list: list[np.ndarray] = []
+    for pp in part_paths:
+        df = pl.read_parquet(str(pp), columns=["pos", "strand", "N_meth", "N_unmeth"])
+        if df.is_empty():
+            continue
+        p_list.append(df["pos"].to_numpy().astype(np.int32, copy=False))
+        s_list.append(_strand_series_to_u8(df["strand"]))
+        m_list.append(df["N_meth"].to_numpy().astype(np.int32, copy=False))
+        u_list.append(df["N_unmeth"].to_numpy().astype(np.int32, copy=False))
+
+    if not p_list:
+        return _ChromFlushResult()
+
+    p = np.ascontiguousarray(p_list[0] if len(p_list) == 1 else np.concatenate(p_list), dtype=np.int32)
+    strand_u8 = np.ascontiguousarray(
+        s_list[0] if len(s_list) == 1 else np.concatenate(s_list), dtype=np.uint8
+    )
+    m = np.ascontiguousarray(m_list[0] if len(m_list) == 1 else np.concatenate(m_list), dtype=np.int32)
+    u = np.ascontiguousarray(u_list[0] if len(u_list) == 1 else np.concatenate(u_list), dtype=np.int32)
+
+    if len(p) > 1:
+        order = np.lexsort((strand_u8, p))
+        p = np.ascontiguousarray(p[order], dtype=np.int32)
+        strand_u8 = np.ascontiguousarray(strand_u8[order], dtype=np.uint8)
+        m = np.ascontiguousarray(m[order], dtype=np.int32)
+        u = np.ascontiguousarray(u[order], dtype=np.int32)
+
+    p, strand_u8, m, u = _collapse_pos_strand_sum(p, strand_u8, m, u)
+
+    n_minus = int(np.count_nonzero(strand_u8 == ord("-")))
+    if merge_strands and n_minus > 0:
+        p, m, u, n_p, n_up, n_um = _merge_strand_labeled_cpgs(p, strand_u8, m, u)
+        strand_col = pl.repeat("+", len(p), dtype=pl.Utf8, eager=True)
+        stats = _ChromFlushResult(
+            n_paired=n_p,
+            n_unpaired_plus=n_up,
+            n_unpaired_minus=n_um,
+            has_minus=True,
+        )
+    elif merge_strands and not used_strand_labeled and allow_positional_dyad_merge:
+        _, needs_merge = _check_sorted_and_merge_needed(p)
+        n_paired = 0
+        if needs_merge:
+            p, m, u, n_paired = _collapse_and_pair_sorted_cpgs(p, m, u)
+        strand_col = pl.repeat("*", len(p), dtype=pl.Utf8, eager=True)
+        stats = _ChromFlushResult(n_paired=n_paired)
+    else:
+        strand_col = _strand_u8_to_series(strand_u8)
+        stats = _ChromFlushResult()
+
+    if len(p) == 0:
+        return stats
+
+    cov = m + u
+    n = len(p)
+    part_dir = temp_sample_dir / f"chrom={chrom}"
+    part_dir.mkdir(exist_ok=True)
+    pl.DataFrame(
+        {
+            "chrom": pl.repeat(chrom, n, dtype=pl.Utf8, eager=True),
+            "pos": pl.Series("pos", p, dtype=pl.Int32),
+            "strand": strand_col,
+            "context": pl.repeat(context, n, dtype=pl.Utf8, eager=True),
+            "N_meth": pl.Series("N_meth", m, dtype=pl.Int32),
+            "N_unmeth": pl.Series("N_unmeth", u, dtype=pl.Int32),
+            "coverage": pl.Series("coverage", cov, dtype=pl.Int32),
+            "sample": pl.repeat(sample_name, n, dtype=pl.Utf8, eager=True),
+        }
+    ).write_parquet(
+        str(part_dir / "part-0.parquet"),
+        compression="zstd",
+        row_group_size=row_group_size,
+    )
+    return stats
+
+
+def _convert_multi_file_sample(
+    paths: list[Path],
+    sample_name: str,
+    output_dir: str,
+    *,
+    row_group_size: int,
+    context: str,
+    reference_fasta: str | None,
+    merge_strands: bool,
+    format: str,
+    coordinate_base: str,
+    canonical_only: bool,
+    mod_code: str | None,
+    _write_workers: int,
+    _chunk_size: int,
+    _qc_out: dict[str, int] | None = None,
+) -> str:
+    """Convert and sum multiple disjoint input files into one sample store."""
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    _warmup_kernels()
+
+    allow_positional_dyad_merge = format not in _PRECOMBINED_NO_HEURISTIC_FORMATS
+    used_strand_labeled = (format == "bedmethyl") or (reference_fasta is not None)
+
+    with tempfile.TemporaryDirectory(prefix=".epykit_convert_multi_", dir=out) as temp_root:
+        temp_root_path = Path(temp_root)
+        part_sample_dirs: list[Path] = []
+        resolved_base = "zero_based"
+        for idx, path in enumerate(paths):
+            part_out = temp_root_path / f"part_{idx}"
+            part_qc: dict[str, int] | None = {} if _qc_out is not None else None
+            resolved_base = convert_sample(
+                str(path),
+                sample_name,
+                str(part_out),
+                row_group_size=row_group_size,
+                context=context,
+                reference_fasta=reference_fasta,
+                merge_strands=False,
+                format=format,
+                coordinate_base=coordinate_base,
+                canonical_only=canonical_only,
+                mod_code=mod_code,
+                _write_workers=_write_workers,
+                _chunk_size=_chunk_size,
+                _qc_out=part_qc,
+            )
+            if _qc_out is not None and part_qc:
+                for k, v in part_qc.items():
+                    _qc_out[k] = _qc_out.get(k, 0) + v
+            part_sample_dirs.append(_sample_dir(part_out, sample_name))
+
+        chrom_to_parts: dict[str, list[Path]] = {}
+        for sdir in part_sample_dirs:
+            for cdir in sorted(sdir.glob("chrom=*")):
+                chrom = cdir.name.split("=", 1)[1]
+                part_file = cdir / "part-0.parquet"
+                if part_file.exists():
+                    chrom_to_parts.setdefault(chrom, []).append(part_file)
+
+        temp_sample_dir = _sample_dir(temp_root_path / "merged", sample_name)
+        temp_sample_dir.mkdir(parents=True)
+
+        workers = max(1, int(_write_workers))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                pool.submit(
+                    _merge_multi_part_chrom,
+                    chrom,
+                    part_files,
+                    sample_name=sample_name,
+                    context=context,
+                    row_group_size=row_group_size,
+                    merge_strands=merge_strands,
+                    allow_positional_dyad_merge=allow_positional_dyad_merge,
+                    used_strand_labeled=used_strand_labeled,
+                    temp_sample_dir=temp_sample_dir,
+                )
+                for chrom, part_files in sorted(chrom_to_parts.items())
+            ]
+            results = [f.result() for f in futs]
+
+        if merge_strands and not used_strand_labeled:
+            n_paired_total = sum(r.n_paired for r in results)
+            if n_paired_total > 0:
+                logger.warning(
+                    "convert: merge_strands=True but no reference_fasta given — "
+                    "CpG dyads are merged by position (strand-free heuristic). "
+                    "Paired %d dyads. "
+                    "For guaranteed strand-aware merging pass reference_fasta=.",
+                    n_paired_total,
+                )
+        elif merge_strands and used_strand_labeled:
+            n_paired_total = sum(r.n_paired for r in results)
+            n_up_total = sum(r.n_unpaired_plus for r in results)
+            n_um_total = sum(r.n_unpaired_minus for r in results)
+            _log_strand_pairing_warning(n_paired_total, n_up_total, n_um_total)
+
+        _promote_sample_dir(temp_sample_dir, _sample_dir(out, sample_name))
+
+    return resolved_base
+
+
 # Public API
 
 
 def convert_sample(
-    input_path: str,
+    input_path: str | Path | Sequence[str | Path],
     sample_name: str,
     output_dir: str,
     row_group_size: int = 1_000_000,
@@ -786,51 +1640,65 @@ def convert_sample(
     format: str = "bismark",
     coordinate_base: str = "auto",
     canonical_only: bool = False,
+    mod_code: str | None = None,
     *,
     _write_workers: int = 2,
     _chunk_size: int = 1_000_000,
+    _qc_out: dict[str, int] | None = None,
 ) -> str:
-    """Convert a Bismark .cov or MethylDackel .bedGraph file into a
-    partitioned Parquet store.
+    """Convert a methylation call file into a partitioned Parquet methylstore.
 
     Parameters
     ----------
     input_path : str
-        Path to the .cov / .cov.gz / .bedGraph / .bedGraph.gz file.
+        Path to the input ``.cov`` / ``.bedGraph`` / ``.bed`` / ``.bedmethyl``
+        (plain or ``.gz``) file.
     sample_name : str
-        Sample identifier written into the `sample` column
+        Sample identifier written into the ``sample`` column.
     output_dir : str
         Directory where Parquet partitions will be written. A completed
         conversion replaces this sample's directory, including old partitions.
     row_group_size : int
-        Approximate Parquet row-group size (default 1 000 000)
+        Approximate Parquet row-group size (default 1 000 000).
     context : str
-        Methylation context label stored in the `context` column
+        Methylation context label stored in the ``context`` column
         ("CpG", "CHG", "CHH"). Default "CpG".
     reference_fasta : str, optional
-        Path to an indexed reference FASTA. When provided, strand is inferred
-        from the reference base at each position. Without this argument,
-        strand defaults to "*".
+        Path to an indexed reference FASTA. For formats without an explicit
+        strand column, strand is inferred from the reference base at each
+        position; without it, strand defaults to ``"*"``. Ignored for
+        ``format="bedmethyl"``, which carries explicit strands in column 6.
     merge_strands : bool
-        If True (default), merge + and - strand CpG pairs into single sites
-        at the + strand position. This is appropriate for .cov files
-        from bismark_methylation_extractor with both strands. Files from
-        bismark2bedGraph are typically already strand-merged.
-    format : {"bismark", "methyldackel", "combined_strand_bed"}
-        Source format. Bismark and MethylDackel use the same 6-column layout
-        (chrom, start, end, methylation_percent, count_methylated,
-        count_unmethylated); MethylDackel prepends a one-line ``track``
-        header that is skipped automatically. Default "bismark".
+        If True (default), merge ``+`` and ``-`` strand CpG pairs into single
+        sites at the ``+`` strand position. Pre-combined inputs (e.g.
+        ``bedmethyl`` with ``.`` strand from ``modkit --combine-strands``, or
+        PacBio ``pbcpg``) are never heuristically re-paired.
+    format : {"bismark", "methyldackel", "combined_strand_bed", "bedmethyl", "pbcpg"}
+        Source format:
+
+        * ``"bismark"`` (default): 6-column Bismark ``.cov[.gz]``.
+        * ``"methyldackel"``: 6-column MethylDackel ``.bedGraph[.gz]`` (skips
+          the leading ``track`` header).
+        * ``"combined_strand_bed"``: 12-column strand-collapsed BED.
+        * ``"bedmethyl"``: 18-column ONT ``modkit pileup`` / ENCODE bedMethyl
+          (tab-delimited or legacy mixed tab+space, optional header).
+        * ``"pbcpg"``: PacBio ``pb-CpG-tools`` 9-column (``model``) or
+          10-column (``count``) BED.
     coordinate_base : {"auto", "one_based", "zero_based"}
         Input coordinate convention. ``"auto"`` (default) detects 1-based
-        Bismark .cov (``start == end``) vs 0-based bedGraph and shifts so
-        ``pos`` is always 0-based. Override to force the convention. (C1)
+        Bismark ``.cov`` (``start == end``) vs 0-based inputs and shifts so
+        ``pos`` is always 0-based. Override to force the convention.
     canonical_only : bool
         If True, keep only the fixed human-style chromosome set (``1``-``22``,
         ``X``, ``Y``, ``M``/``MT``, with or without a ``chr`` prefix; see
         :mod:`epykit._chroms`) and drop every other contig before strand
         handling and the partition write. One INFO line names the dropped
         contigs. Default False keeps every contig in the input.
+    mod_code : str, optional
+        Modification code filter for ``format="bedmethyl"`` (default ``"m"``
+        for 5mC when ``format="bedmethyl"``; must be ``None`` for other
+        formats). Pass ``"h"`` for 5hmC, or ``"m+h"`` to sum 5mC + 5hmC
+        against ``Nvalid_cov`` for WGBS-equivalent total modified cytosine.
 
     Returns
     -------
@@ -852,13 +1720,41 @@ def convert_sample(
     if format not in _FORMAT_SKIP_ROWS:
         raise ValueError(f"Unknown format {format!r}; expected one of {sorted(_FORMAT_SKIP_ROWS)}")
 
-    p = Path(input_path)
+    _, mod_codes = _normalize_mod_code(format, mod_code)
+    allow_positional_dyad_merge = format not in _PRECOMBINED_NO_HEURISTIC_FORMATS
+
+    paths = _normalize_input_paths(input_path)
+    if len(paths) > 1:
+        return _convert_multi_file_sample(
+            paths,
+            sample_name,
+            output_dir,
+            row_group_size=row_group_size,
+            context=context,
+            reference_fasta=reference_fasta,
+            merge_strands=merge_strands,
+            format=format,
+            coordinate_base=coordinate_base,
+            canonical_only=canonical_only,
+            mod_code=mod_code,
+            _write_workers=_write_workers,
+            _chunk_size=_chunk_size,
+            _qc_out=_qc_out,
+        )
+
+    p = paths[0]
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    lf, resolved_base = _build_projected_lazyframe(p, format, coordinate_base)
+    lf, resolved_base, has_input_strand, is_multi_mod = _build_projected_lazyframe(
+        p, format, coordinate_base, mod_codes=mod_codes
+    )
 
-    fasta = _open_fasta(reference_fasta) if reference_fasta is not None else None
+    fasta = (
+        _open_fasta(reference_fasta)
+        if (reference_fasta is not None and not has_input_strand)
+        else None
+    )
     fasta_lock = threading.Lock() if fasta is not None else None
 
     _warmup_kernels()
@@ -868,7 +1764,10 @@ def convert_sample(
     p_buf: list[np.ndarray] = []
     m_buf: list[np.ndarray] = []
     u_buf: list[np.ndarray] = []
-    deferred: dict[str, tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]] = {}
+    s_buf: list[np.ndarray] = []
+    deferred: dict[
+        str, tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray], list[np.ndarray]]
+    ] = {}
     deferred_rows = 0
 
     chrom_futures: dict[str, Future[_ChromFlushResult]] = {}
@@ -882,6 +1781,7 @@ def convert_sample(
             temp_sample_dir = _sample_dir(Path(temp_root), sample_name)
             temp_sample_dir.mkdir(parents=True)
 
+            defer_strand_merge = is_multi_mod and merge_strands
             workers = max(1, int(_write_workers))
             with ThreadPoolExecutor(max_workers=workers) as writer_pool:
 
@@ -890,6 +1790,7 @@ def convert_sample(
                     pc: list[np.ndarray],
                     mc: list[np.ndarray],
                     uc: list[np.ndarray],
+                    sc: list[np.ndarray] | None,
                 ) -> None:
                     prior = chrom_futures.get(chrom)
                     fut = writer_pool.submit(
@@ -898,6 +1799,7 @@ def convert_sample(
                         pc,
                         mc,
                         uc,
+                        sc,
                         sample_name=sample_name,
                         context=context,
                         row_group_size=row_group_size,
@@ -906,30 +1808,42 @@ def convert_sample(
                         fasta_lock=fasta_lock,
                         temp_sample_dir=temp_sample_dir,
                         prior_future=prior,
+                        is_multi_mod=is_multi_mod,
+                        allow_positional_dyad_merge=allow_positional_dyad_merge,
+                        defer_strand_merge=defer_strand_merge,
                     )
                     chrom_futures[chrom] = fut
                     all_futures.append(fut)
 
                 def _flush_current() -> None:
-                    nonlocal cur_chrom, p_buf, m_buf, u_buf
+                    nonlocal cur_chrom, p_buf, m_buf, u_buf, s_buf
                     if cur_chrom is None:
                         return
-                    _submit_chrom(cur_chrom, p_buf, m_buf, u_buf)
+                    _submit_chrom(
+                        cur_chrom,
+                        p_buf,
+                        m_buf,
+                        u_buf,
+                        s_buf if has_input_strand else None,
+                    )
                     cur_chrom = None
                     p_buf = []
                     m_buf = []
                     u_buf = []
+                    s_buf = []
 
                 def _flush_deferred() -> None:
                     nonlocal deferred_rows
-                    for ch, (pc, mc, uc) in list(deferred.items()):
-                        _submit_chrom(ch, pc, mc, uc)
+                    for ch, (pc, mc, uc, sc) in list(deferred.items()):
+                        _submit_chrom(ch, pc, mc, uc, sc if has_input_strand else None)
                     deferred.clear()
                     deferred_rows = 0
 
                 for batch in _iter_batches(lf, chunk_size=_chunk_size):
                     if batch.height == 0:
                         continue
+                    if _qc_out is not None:
+                        _accumulate_bedmethyl_qc(batch, canonical_only, _qc_out)
                     rle = batch["chrom"].rle().struct.unnest()
                     run_vals = rle["value"].to_list()
                     run_lens = rle["len"].to_numpy()
@@ -938,6 +1852,7 @@ def convert_sample(
                     pos_np = batch["pos"].to_numpy()
                     meth_np = batch["N_meth"].to_numpy()
                     unmeth_np = batch["N_unmeth"].to_numpy()
+                    strand_np = _strand_series_to_u8(batch["strand"]) if has_input_strand else None
 
                     multi_run = len(run_vals) > 1
                     batch_interleaved = len(run_vals) != len(set(run_vals))
@@ -956,19 +1871,24 @@ def convert_sample(
                                 p_buf.append(pos_np[start:end].copy())
                                 m_buf.append(meth_np[start:end].copy())
                                 u_buf.append(unmeth_np[start:end].copy())
+                                if strand_np is not None:
+                                    s_buf.append(strand_np[start:end].copy())
                             else:
                                 p_buf.append(pos_np)
                                 m_buf.append(meth_np)
                                 u_buf.append(unmeth_np)
+                                if strand_np is not None:
+                                    s_buf.append(strand_np)
                             start = end
                     else:
                         if cur_chrom is not None:
-                            deferred[cur_chrom] = (p_buf, m_buf, u_buf)
+                            deferred[cur_chrom] = (p_buf, m_buf, u_buf, s_buf)
                             deferred_rows += sum(len(a) for a in p_buf)
                             cur_chrom = None
                             p_buf = []
                             m_buf = []
                             u_buf = []
+                            s_buf = []
                         start = 0
                         for chrom, length in zip(run_vals, run_lens, strict=True):
                             end = start + int(length)
@@ -977,11 +1897,13 @@ def convert_sample(
                                 continue
                             entry = deferred.get(chrom)
                             if entry is None:
-                                entry = ([], [], [])
+                                entry = ([], [], [], [])
                                 deferred[chrom] = entry
                             entry[0].append(pos_np[start:end].copy())
                             entry[1].append(meth_np[start:end].copy())
                             entry[2].append(unmeth_np[start:end].copy())
+                            if strand_np is not None:
+                                entry[3].append(strand_np[start:end].copy())
                             deferred_rows += end - start
                             start = end
                         if deferred_rows >= _DEFERRED_ROW_LIMIT:
@@ -991,13 +1913,37 @@ def convert_sample(
                 if deferred:
                     _flush_deferred()
 
-            # Gather all futures (propagating any worker exception) and aggregate stats.
-            results = [fut.result() for fut in all_futures]
+                # Gather all flush futures first (propagating any worker exception).
+                results = [fut.result() for fut in all_futures]
+
+                # For multi-mod bedMethyl (e.g. 'm+h') with explicit +/- strands,
+                # run CpG dyad merging once per chromosome after all mod rows
+                # have been collapsed so interleaved batches stay exact.
+                if defer_strand_merge:
+                    chroms_to_merge = [
+                        ch
+                        for ch, fut in chrom_futures.items()
+                        if fut.result().has_minus
+                    ]
+                    if chroms_to_merge:
+                        merge_futs = [
+                            writer_pool.submit(
+                                _finalize_chrom_strand_merge,
+                                ch,
+                                sample_name=sample_name,
+                                context=context,
+                                row_group_size=row_group_size,
+                                temp_sample_dir=temp_sample_dir,
+                            )
+                            for ch in chroms_to_merge
+                        ]
+                        results = [mf.result() for mf in merge_futs]
 
             if canonical_only and seen_chroms:
                 filter_canonical_logged(sorted(seen_chroms), context=f"convert/{sample_name}")
 
-            if merge_strands and reference_fasta is None:
+            used_strand_labeled = has_input_strand or (reference_fasta is not None)
+            if merge_strands and not used_strand_labeled:
                 n_paired_total = sum(r.n_paired for r in results)
                 if n_paired_total > 0:
                     logger.warning(
@@ -1007,7 +1953,7 @@ def convert_sample(
                         "For guaranteed strand-aware merging pass reference_fasta=.",
                         n_paired_total,
                     )
-            elif merge_strands and reference_fasta is not None:
+            elif merge_strands and used_strand_labeled:
                 n_paired_total = sum(r.n_paired for r in results)
                 n_up_total = sum(r.n_unpaired_plus for r in results)
                 n_um_total = sum(r.n_unpaired_minus for r in results)
@@ -1022,7 +1968,7 @@ def convert_sample(
 
 
 def ensure_converted_sample(
-    input_path: str,
+    input_path: str | Path | Sequence[str | Path],
     sample_name: str,
     output_dir: str,
     row_group_size: int = 1_000_000,
@@ -1032,6 +1978,7 @@ def ensure_converted_sample(
     coordinate_base: str = "auto",
     canonical_only: bool = False,
     merge_strands: bool = True,
+    mod_code: str | None = None,
     *,
     _write_workers: int = 2,
 ) -> bool:
@@ -1039,24 +1986,27 @@ def ensure_converted_sample(
 
     Returns True when a fresh conversion was performed, False when the
     existing partitioned store was reused without changes. The conversion
-    settings, including ``canonical_only`` and ``merge_strands``, are part of
-    the per-sample manifest; a sample cached under different settings is
-    rebuilt and its whole partition directory replaced, so no stale contig
-    survives.
+    settings, including ``canonical_only``, ``merge_strands``, and
+    ``mod_code``, are part of the per-sample manifest; a sample cached under
+    different settings is rebuilt and its whole partition directory replaced,
+    so no stale contig survives.
     """
-    source_path = Path(input_path)
+    source_paths = _normalize_input_paths(input_path)
     output_root = Path(output_dir)
     output_root.mkdir(parents=True, exist_ok=True)
 
+    canonical_mod_code, _ = _normalize_mod_code(format, mod_code)
+
     final_sample_dir = _sample_dir(output_root, sample_name)
     if _can_reuse_sample(
-        source_path,
+        source_paths,
         final_sample_dir,
         row_group_size,
         format=format,
         coordinate_base=coordinate_base,
         canonical_only=canonical_only,
         merge_strands=merge_strands,
+        mod_code=canonical_mod_code,
     ):
         return False
 
@@ -1065,8 +2015,9 @@ def ensure_converted_sample(
         shutil.rmtree(temp_root)
 
     try:
+        qc_counts: dict[str, int] | None = {} if format == "bedmethyl" else None
         resolved_base = convert_sample(
-            input_path,
+            source_paths,
             sample_name,
             str(temp_root),
             row_group_size=row_group_size,
@@ -1076,13 +2027,16 @@ def ensure_converted_sample(
             format=format,
             coordinate_base=coordinate_base,
             canonical_only=canonical_only,
+            mod_code=canonical_mod_code,
             _write_workers=_write_workers,
+            _qc_out=qc_counts,
         )
         temp_sample_dir = _sample_dir(temp_root, sample_name)
         chroms = _expected_chrom_dirs(temp_sample_dir)
+        longread_qc = _finalize_longread_qc(qc_counts) if qc_counts is not None else None
         manifest = _SampleManifest(
             sample_name=sample_name,
-            source=_file_signature(source_path),
+            source=_source_signature(source_paths),
             chroms=chroms,
             row_group_size=row_group_size,
             format=format,
@@ -1090,6 +2044,8 @@ def ensure_converted_sample(
             resolved_coordinate_base=resolved_base,
             canonical_only=canonical_only,
             merge_strands=merge_strands,
+            mod_code=canonical_mod_code,
+            longread_qc=longread_qc,
         )
         _write_json(_manifest_path(temp_sample_dir), _manifest_payload(manifest))
         _promote_sample_dir(temp_sample_dir, final_sample_dir)

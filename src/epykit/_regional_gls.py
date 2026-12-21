@@ -565,6 +565,10 @@ def run_regional_gls(
     selection_method="experimental_fdp",
     workers=None,
     cache=True,
+    empirical_strata=None,
+    design=None,
+    covariates=None,
+    treatment_col="treatment",
 ):
     """Stream a label-independent union; replay support, discovery and fitting."""
     _validate_regional_settings(window_bp, min_cpgs, max_gap, min_length, min_effect,
@@ -572,6 +576,58 @@ def run_regional_gls(
                                 record_scan_scores, pooled_decoy_covariance, selection_method)
     if discovery_method not in {"boxcar", "precision_multiscale"}:
         raise ValueError("Unknown regional discovery method")
+    has_cov = design is not None or (covariates is not None and len(covariates) > 0)
+    if empirical_strata is not None and has_cov:
+        raise ValueError(
+            "Pass either empirical_strata (paired sign-flip regional_gls) or "
+            "design/covariates (Freedman-Lane covariate regional_gls), not both."
+        )
+    if empirical_strata is not None:
+        from ._regional_gls_design import run_regional_gls_paired
+
+        return run_regional_gls_paired(
+            md,
+            strata_col=empirical_strata,
+            chromosomes=chromosomes,
+            canonical_only=canonical_only,
+            window_bp=window_bp,
+            min_cpgs=min_cpgs,
+            max_gap=max_gap,
+            min_length=min_length,
+            min_effect=min_effect,
+            boundary_min_effect=boundary_min_effect,
+            n_perm=n_perm,
+            seed=seed,
+            q_cutoff=q_cutoff,
+            calibration=calibration,
+            discovery_method=discovery_method,
+            selection_method=selection_method,
+            workers=workers,
+        )
+    if has_cov:
+        from ._regional_gls_design import run_regional_gls_covariate
+
+        return run_regional_gls_covariate(
+            md,
+            design=design,
+            covariates=covariates,
+            treatment_col=treatment_col,
+            chromosomes=chromosomes,
+            canonical_only=canonical_only,
+            window_bp=window_bp,
+            min_cpgs=min_cpgs,
+            max_gap=max_gap,
+            min_length=min_length,
+            min_effect=min_effect,
+            boundary_min_effect=boundary_min_effect,
+            n_perm=n_perm,
+            seed=seed,
+            q_cutoff=q_cutoff,
+            calibration=calibration,
+            discovery_method=discovery_method,
+            selection_method=selection_method,
+            workers=workers,
+        )
     selection_column = "maxT_pvalue" if selection_method == "max_t" else "combined_qvalue"
     samples = list(md.control_ids) + list(md.treatment_ids)
     if len(samples) != len(set(samples)):

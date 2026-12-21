@@ -22,7 +22,7 @@ epykit [-v | -q] <subcommand> [options]
 
 | Subcommand | Purpose |
 |------------|---------|
-| [`convert`](#convert) | Convert a Bismark `.cov[.gz]` or MethylDackel `.bedGraph[.gz]` file to Parquet |
+| [`convert`](#convert) | Convert Bismark, MethylDackel, combined-strand BED, ONT bedMethyl, or PacBio pb-CpG-tools files to Parquet |
 | [`filter`](#filter) | Per-sample coverage and blacklist filtering |
 | [`summary`](#summary) | Per-chromosome summary statistics for one sample |
 | [`dmc`](#dmc) | Per-CpG differential methylation calling |
@@ -58,10 +58,11 @@ used). See [Deprecations](../reference/deprecations.md).
 
 ## `convert`
 
-Convert one Bismark `.cov[.gz]` or MethylDackel `.bedGraph[.gz]` file into the
-partitioned Parquet store (`sample=<id>/chrom=<c>/part-0.parquet`). Run once per sample;
-`ep.read_bismark()` / `ep.read_methyldackel()` in Python do the same across a samplesheet
-with automatic sample-level parallelism and caching.
+Convert one Bismark `.cov[.gz]`, MethylDackel `.bedGraph[.gz]`, 12-column
+combined-strand BED, ONT `modkit` bedMethyl, or PacBio `pb-CpG-tools` BED file
+into the partitioned Parquet store (`sample=<id>/chrom=<c>/part-0.parquet`).
+Pass `;`-separated paths to `--input` to sum split files (e.g. ONT
+`wf-human-variation` `hap1;hap2;ungrouped`) into a single sample.
 
 ```bash
 epykit convert \
@@ -70,14 +71,24 @@ epykit convert \
     --output-dir methyl_store/ \
     --format bismark \
     --coordinate-base auto
+
+# ONT bedMethyl (combining split hap1/hap2/ungrouped outputs)
+epykit convert \
+    --input "s1.1.bedmethyl.gz;s1.2.bedmethyl.gz;s1.ungrouped.bedmethyl.gz" \
+    --sample-id s1 \
+    --output-dir ont_store/ \
+    --format bedmethyl \
+    --mod-code m \
+    --canonical-only
 ```
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--input PATH` | *required* | Path to `.cov[.gz]` or `.bedGraph[.gz]`. |
+| `--input PATH` | *required* | Input file path, or `;`-separated paths to sum into one sample (e.g. `hap1;hap2;ungrouped`). |
 | `--sample-id ID` | *required* | Sample identifier written into the `sample` column and partition. |
 | `--output-dir PATH` | *required* | Output Parquet store directory. |
-| `--format {bismark,methyldackel}` | `bismark` | Input format. `methyldackel` skips the leading 1-line `track` header automatically. |
+| `--format {bismark,methyldackel,combined_strand_bed,bedmethyl,pbcpg}` | `bismark` | Input format. `methyldackel` skips the leading `track` header; `bedmethyl` handles pure-tab and legacy mixed tab+space 18-col ONT files; `pbcpg` handles 9-col (`model`) and 10-col (`count`) PacBio files. |
+| `--mod-code CODE` | `None` (`"m"` for `bedmethyl`) | Modification code filter for `--format bedmethyl` (`"m"`, `"h"`, or WGBS-equivalent `"m+h"`). |
 | `--context {CpG,CHG,CHH}` | `CpG` | Cytosine context label written into the `context` column (not a row filter). |
 | `--reference-fasta PATH` | `None` | Indexed reference FASTA (`.fai`) for strand inference and exact CpG dyad merging. |
 | `--merge-cpg` / `--no-merge-cpg` | merge enabled | Merge symmetric CpG dyads (`+`/`-`, matching `merge_strands=True`) or keep per-strand records (`--no-merge-cpg`). |

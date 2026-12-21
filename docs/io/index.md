@@ -12,8 +12,13 @@ returns a `MethylData` object for downstream analysis.
 | [`ep.read_bismark()`](read-bismark.md) | Bismark `.cov[.gz]` | 6-column Bismark coverage files (1-based `start == end`, auto-shifted by `-1` to 0-based `pos`) |
 | [`ep.read_methyldackel()`](read-methyldackel.md) | MethylDackel `.bedGraph[.gz]` | 6-column MethylDackel bedGraph output (0-based half-open; skips 1 leading `track` header line) |
 | [`ep.read_combined_strand_bed()`](read-combined-strand-bed.md) | 12-column combined-strand BED | 0-based half-open strand-collapsed methylation BED files |
+| [`ep.read_bedmethyl()`](read-bedmethyl.md) | ONT `modkit` / ENCODE bedMethyl | 18-column long-read bedMethyl (pure-tab or legacy tab+space, `mod_code` `"m"`/`"h"`/`"m+h"`, explicit strands, `;`-joined multi-file summing, QC cols 10–18) |
+| [`ep.read_phased_bedmethyl()`](read-bedmethyl.md#companion-helpers) | Phased ONT bedMethyl | Wide (`hap1_path`, `hap2_path`) or long (`donor`, `haplotype`) phased samplesheets for ASM |
+| [`ep.read_bedmethyl_5mc_5hmc()`](read-bedmethyl.md#companion-helpers) | Dual 5mC + 5hmC bedMethyl | Reads both `mod_code="m"` and `"h"` from one samplesheet into `(md_5mc, md_5hmc)` |
+| [`ep.read_pbcpg()`](read-pbcpg.md) | PacBio `pb-CpG-tools` BED | 9-column (`model`) or 10-column (`count`) PacBio HiFi CpG BED files |
+| [`ep.read_phased_pbcpg()`](read-pbcpg.md) | Phased PacBio `pb-CpG-tools` | Wide or long phased `hap1`/`hap2` samplesheets for ASM |
 | [`ep.read_nfcore_methylseq()`](read-nfcore.md) | nf-core/methylseq run directory | Direct ingestion from `<run_dir>/results/bismark/deduplicated/*.cov[.gz]` and `<run_dir>/<samplesheet_name>` |
-| [`ep.convert_sample()`](read-bismark.md#low-level-single-sample-conversion) | Single `.cov` / `.bedGraph` / combined BED | Low-level single-sample converter used by the readers and `epykit convert` |
+| [`ep.convert_sample()`](read-bismark.md#low-level-single-sample-conversion) | Single or `;`-joined call files | Low-level single-sample converter used by the readers and `epykit convert` |
 | [`ep.load()`](load-save.md) | Saved `MethylData` directory | Reconstruct a previously saved `MethylData` object |
 
 ## How Readers Work
@@ -110,6 +115,8 @@ Every `part-0.parquet` file uses the same 8-column schema:
 - **Bismark pipeline** -- Use [`ep.read_bismark()`](read-bismark.md).
 - **MethylDackel / PileOMeth** -- Use [`ep.read_methyldackel()`](read-methyldackel.md).
 - **12-column strand-collapsed BED** -- Use [`ep.read_combined_strand_bed()`](read-combined-strand-bed.md).
+- **ONT `modkit` / EPI2ME `wf-human-variation`** -- Use [`ep.read_bedmethyl()`](read-bedmethyl.md) (join `hap1;hap2;ungrouped` with `;` to sum split outputs into one sample).
+- **PacBio HiFi `pb-CpG-tools`** -- Use [`ep.read_pbcpg()`](read-pbcpg.md).
 - **nf-core/methylseq** -- Use [`ep.read_nfcore_methylseq()`](read-nfcore.md) to match
   `sample_id` rows from `<run_dir>/samplesheet.csv` directly against
   `<run_dir>/results/bismark/deduplicated/*.cov[.gz]`.

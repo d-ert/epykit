@@ -95,14 +95,15 @@ contigs via `filter_canonical_logged`.
 | Path | Role |
 |---|---|
 | `methyldata.py` | `MethylData` container, `save()`/`load()`, `get_dmc()`, `dmc_store`, `region_beta()`, export wrappers |
-| `io.py` | Samplesheet readers (`read_bismark`, `read_methyldackel`, `read_combined_strand_bed`, `read_nfcore_methylseq`) and bounded parallel batch conversion |
-| `convert.py`, `_convert_kernels.py` | Streaming chromosome-by-chromosome `.cov`/`.bedGraph`/BED ingestion, coordinate-base detection, and Numba `@njit` strand-inference / CpG-dyad merging kernels |
+| `io.py` | Samplesheet readers (`read_bismark`, `read_methyldackel`, `read_combined_strand_bed`, `read_bedmethyl`, `read_pbcpg`, `read_phased_bedmethyl`, `read_phased_pbcpg`, `read_bedmethyl_5mc_5hmc`, `read_nfcore_methylseq`) and bounded parallel batch conversion |
+| `convert.py`, `_convert_kernels.py` | Streaming chromosome-by-chromosome `.cov`/`.bedGraph`/BED/`bedMethyl`/`pb-CpG-tools` ingestion, `;`-joined multi-file summing, coordinate-base detection, bedMethyl QC accumulation, and Numba `@njit` strand-inference / CpG-dyad / multi-mod merging kernels |
 | `filter.py`, `pp.py` | Coverage filtering, normalization, `set_unite_type()`, `aggregate_regions()`, and `smooth()` |
 | `tl.py` | High-level orchestrators (`qc`, `dmc`, `dmr`, `diagnose_dmr_calling`, `annotate`) |
 | `_dmc_config.py`, `_dmc_engines.py`, `_dmc_stages.py`, `_dmc_store.py` | Frozen `DMCConfig`, engine registry, 9-stage `tl.dmc` pipeline, and streaming per-chromosome `DMCStore` |
 | `dmc.py` | All four per-CpG engines (`lr`, `glm`, `welch_t`, `fisher`) + `glm_contrast`, Smyth log-F EB dispersion, 5 FDR methods, `combine_neighbour_pvalues`, `shrink_meth_diff`, `empirical_fdr_for_dmc` |
 | `_glm.py` | Wilkinson-formula `build_design`, `resolve_contrast`, batched CPU IRLS, dispersion-scaled `wald_test`, Newcombe / delta-method / Welch CIs |
-| `_regional_gls.py`, `_regional_gls_discovery.py`, `_regional_gls_masked.py`, `_regional_gls_native.py` | Default `regional_gls` DMR caller: multiscale tricube discovery, observed-mask & complete-support Numba REML spatial GLS, and permutation calibration |
+| `_regional_gls.py`, `_regional_gls_discovery.py`, `_regional_gls_masked.py`, `_regional_gls_native.py`, `_regional_gls_design.py` | Default `regional_gls` DMR caller: multiscale tricube discovery, observed-mask & complete-support Numba REML spatial GLS, paired sign-flip & Freedman-Lane covariate subspace extensions, and permutation calibration |
+| `_longread.py` | Long-read workflows: haplotype-resolved ASM calling (`tl.asm`, unoriented consensus & oriented paired `regional_gls`) and joint 5mC vs 5hmC region comparison (`tl.compare_5mc_5hmc`) |
 | `dmr.py`, `_region_search.py` | `chain_merge` (with complete-interval-family BY in `_region_search.py`), `tile`, `sliding_window`, `empirical_fdr_for_dmr`, `empirical_fdr_for_chain_merge`, `smooth_methylation_gaussian`, `smooth_methylation_bsmooth` |
 | `_smoothed_store.py` | Temporary pseudo-count methylstore builder used only by deprecated `tl.dmc(use_smoothed=True)` |
 | `qc.py` | Bisulfite conversion rate, global methylation, coverage uniformity, sex check, intermediate-beta score, sample correlation, and non-central *t* `power()` |

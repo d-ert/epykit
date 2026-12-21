@@ -257,6 +257,149 @@ def _merge_strand_labeled_cpgs(
     return out_pos[:w], out_meth[:w], out_unmeth[:w], n_paired, n_unpaired_plus, n_unpaired_minus
 
 
+@_safe_njit(nogil=True)
+def _collapse_duplicate_positions(
+    pos: np.ndarray,
+    n_meth: np.ndarray,
+    n_unmeth: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Collapse exact duplicate sorted ``pos`` rows without (p, p + 1) pairing.
+
+    Used for formats that are already strand-combined (e.g., ``bedmethyl`` with
+    ``.`` strand from ``modkit pileup --combine-strands``, or PacBio
+    ``pb-CpG-tools``), where adjacent positions ``p`` and ``p + 1`` must NOT be
+    heuristically merged as a CpG dyad.
+    """
+    n = len(pos)
+    out_pos = np.empty(n, dtype=np.int32)
+    out_meth = np.empty(n, dtype=np.int32)
+    out_unmeth = np.empty(n, dtype=np.int32)
+    if n == 0:
+        return out_pos[:0], out_meth[:0], out_unmeth[:0]
+
+    u = 0
+    out_pos[0] = pos[0]
+    out_meth[0] = n_meth[0]
+    out_unmeth[0] = n_unmeth[0]
+    for i in range(1, n):
+        p = pos[i]
+        if p == out_pos[u]:
+            out_meth[u] += n_meth[i]
+            out_unmeth[u] += n_unmeth[i]
+        else:
+            u += 1
+            out_pos[u] = p
+            out_meth[u] = n_meth[i]
+            out_unmeth[u] = n_unmeth[i]
+    k = u + 1
+    return out_pos[:k], out_meth[:k], out_unmeth[:k]
+
+
+@_safe_njit(nogil=True)
+def _collapse_multi_mod_rows(
+    pos: np.ndarray,
+    strand_u8: np.ndarray,
+    n_mod: np.ndarray,
+    n_valid_cov: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Collapse multiple modification-code rows (e.g., ``m`` + ``h``) per ``(pos, strand)``.
+
+    Input arrays MUST be sorted by ``(pos, strand_u8)`` (non-decreasing).
+
+    In ``modkit`` bedMethyl files, rows for ``m`` (5mC) and ``h`` (5hmC) at the
+    same ``(chrom, pos, strand)`` share the same ``Nvalid_cov`` denominator.
+    Collapsing them sums ``n_mod`` across the selected modification codes,
+    retains ``max(n_valid_cov)`` as total coverage, and derives
+    ``n_unmeth = max(cov - sum(n_mod), 0)``.
+
+    Returns ``(out_pos, out_strand_u8, out_meth, out_unmeth)``.
+    """
+    n = len(pos)
+    out_pos = np.empty(n, dtype=np.int32)
+    out_strand = np.empty(n, dtype=np.uint8)
+    out_meth = np.empty(n, dtype=np.int32)
+    out_unmeth = np.empty(n, dtype=np.int32)
+    if n == 0:
+        return out_pos[:0], out_strand[:0], out_meth[:0], out_unmeth[:0]
+
+    u = 0
+    cur_pos = pos[0]
+    cur_strand = strand_u8[0]
+    cur_meth = np.int64(n_mod[0])
+    cur_cov = np.int64(n_valid_cov[0])
+
+    for i in range(1, n):
+        p = pos[i]
+        s = strand_u8[i]
+        if p == cur_pos and s == cur_strand:
+            cur_meth += np.int64(n_mod[i])
+            c = np.int64(n_valid_cov[i])
+            if c > cur_cov:
+                cur_cov = c
+        else:
+            out_pos[u] = cur_pos
+            out_strand[u] = cur_strand
+            out_meth[u] = np.int32(cur_meth)
+            rem = cur_cov - cur_meth
+            out_unmeth[u] = np.int32(rem if rem > 0 else 0)
+            u += 1
+            cur_pos = p
+            cur_strand = s
+            cur_meth = np.int64(n_mod[i])
+            cur_cov = np.int64(n_valid_cov[i])
+
+    out_pos[u] = cur_pos
+    out_strand[u] = cur_strand
+    out_meth[u] = np.int32(cur_meth)
+    rem = cur_cov - cur_meth
+    out_unmeth[u] = np.int32(rem if rem > 0 else 0)
+    k = u + 1
+    return out_pos[:k], out_strand[:k], out_meth[:k], out_unmeth[:k]
+
+
+@_safe_njit(nogil=True)
+def _collapse_pos_strand_sum(
+    pos: np.ndarray,
+    strand_u8: np.ndarray,
+    n_meth: np.ndarray,
+    n_unmeth: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Sum ``n_meth`` and ``n_unmeth`` across identical ``(pos, strand_u8)`` rows.
+
+    Input arrays MUST be sorted by ``(pos, strand_u8)`` (non-decreasing).
+    Used when combining multiple disjoint input files for the same sample
+    (e.g., ONT ``wf-human-variation`` ``hap1 + hap2 + ungrouped`` or multiple
+    flowcells).
+    """
+    n = len(pos)
+    out_pos = np.empty(n, dtype=np.int32)
+    out_strand = np.empty(n, dtype=np.uint8)
+    out_meth = np.empty(n, dtype=np.int32)
+    out_unmeth = np.empty(n, dtype=np.int32)
+    if n == 0:
+        return out_pos[:0], out_strand[:0], out_meth[:0], out_unmeth[:0]
+
+    u = 0
+    out_pos[0] = pos[0]
+    out_strand[0] = strand_u8[0]
+    out_meth[0] = n_meth[0]
+    out_unmeth[0] = n_unmeth[0]
+    for i in range(1, n):
+        p = pos[i]
+        s = strand_u8[i]
+        if p == out_pos[u] and s == out_strand[u]:
+            out_meth[u] += n_meth[i]
+            out_unmeth[u] += n_unmeth[i]
+        else:
+            u += 1
+            out_pos[u] = p
+            out_strand[u] = s
+            out_meth[u] = n_meth[i]
+            out_unmeth[u] = n_unmeth[i]
+    k = u + 1
+    return out_pos[:k], out_strand[:k], out_meth[:k], out_unmeth[:k]
+
+
 def _warmup_kernels() -> None:
     """Compile or load cached Numba kernels once on the calling thread."""
     global _WARMED_UP
@@ -269,6 +412,9 @@ def _warmup_kernels() -> None:
         dummy_u8 = np.empty(0, dtype=np.uint8)
         _check_sorted_and_merge_needed(dummy_i32)
         _collapse_and_pair_sorted_cpgs(dummy_i32, dummy_i32, dummy_i32)
+        _collapse_duplicate_positions(dummy_i32, dummy_i32, dummy_i32)
+        _collapse_multi_mod_rows(dummy_i32, dummy_u8, dummy_i32, dummy_i32)
+        _collapse_pos_strand_sum(dummy_i32, dummy_u8, dummy_i32, dummy_i32)
         _infer_strand_from_seq(dummy_i32, dummy_u8)
         _merge_strand_labeled_cpgs(dummy_i32, dummy_u8, dummy_i32, dummy_i32)
         _WARMED_UP = True
@@ -277,6 +423,9 @@ def _warmup_kernels() -> None:
 __all__ = [
     "_check_sorted_and_merge_needed",
     "_collapse_and_pair_sorted_cpgs",
+    "_collapse_duplicate_positions",
+    "_collapse_multi_mod_rows",
+    "_collapse_pos_strand_sum",
     "_infer_strand_from_seq",
     "_merge_strand_labeled_cpgs",
     "_warmup_kernels",

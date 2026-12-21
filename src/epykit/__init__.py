@@ -75,10 +75,15 @@ from .export import (  # noqa: E402
 )
 from .io import (  # noqa: E402
     load,
+    read_bedmethyl,
+    read_bedmethyl_5mc_5hmc,
     read_bismark,
     read_combined_strand_bed,
     read_methyldackel,
     read_nfcore_methylseq,
+    read_pbcpg,
+    read_phased_bedmethyl,
+    read_phased_pbcpg,
 )
 from .methyldata import MethylData  # noqa: E402
 from .qc import (  # noqa: E402
@@ -86,6 +91,7 @@ from .qc import (  # noqa: E402
     contamination_estimate,
     coverage_uniformity,
     global_methylation_report,
+    longread_qc_report,
     sex_check,
 )
 from .qc import (  # noqa: E402
@@ -122,14 +128,20 @@ __all__ = [
     "get_tmp_dir",
     "global_methylation_report",
     "load",
+    "longread_qc_report",
     "pl",
     "power_calc",
     "pp",
     "query",
+    "read_bedmethyl",
+    "read_bedmethyl_5mc_5hmc",
     "read_bismark",
     "read_combined_strand_bed",
     "read_methyldackel",
     "read_nfcore_methylseq",
+    "read_pbcpg",
+    "read_phased_bedmethyl",
+    "read_phased_pbcpg",
     "sample_correlation_qc",
     "set_tmp_dir",
     "sex_check",

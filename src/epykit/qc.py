@@ -888,3 +888,68 @@ def power(
         if _power_at_n(n) >= target:
             return n
     return 10_000
+
+
+def longread_qc_report(
+    raw_store_path: str,
+    samples: list[str],
+) -> pl.DataFrame:
+    """Read per-sample bedMethyl long-read QC summaries from raw conversion manifests.
+
+    Reads the ``longread_qc`` summary stored in each sample's
+    ``.epykit_raw_manifest.json`` during ``bedmethyl`` ingestion (accumulated
+    from columns 10-18: ``Nvalid_cov``, ``Nmod``, ``Ncanonical``,
+    ``Nother_mod``, ``Ndelete``, ``Nfail``, ``Ndiff``, ``Nnocall``).
+
+    Returns an empty DataFrame with the canonical schema if no samples carry
+    long-read QC metadata.
+    """
+    from . import _cache
+    from .convert import RAW_MANIFEST_NAME
+
+    schema = {
+        "sample_id": pl.Utf8,
+        "n_rows": pl.Int64,
+        "n_valid_cov": pl.Int64,
+        "n_mod": pl.Int64,
+        "n_canonical": pl.Int64,
+        "n_other_mod": pl.Int64,
+        "n_delete": pl.Int64,
+        "n_fail": pl.Int64,
+        "n_diff": pl.Int64,
+        "n_nocall": pl.Int64,
+        "mod_fail_rate": pl.Float64,
+        "other_mod_rate": pl.Float64,
+        "mismatch_rate": pl.Float64,
+        "deletion_rate": pl.Float64,
+        "nocall_rate": pl.Float64,
+    }
+    store = Path(raw_store_path)
+    rows: list[dict] = []
+    for sid in samples:
+        manifest = _cache.load_json(_cache.sample_dir(store, sid) / RAW_MANIFEST_NAME)
+        lr_qc = manifest.get("longread_qc") if isinstance(manifest, dict) else None
+        if not isinstance(lr_qc, dict):
+            continue
+        rows.append(
+            {
+                "sample_id": sid,
+                "n_rows": int(lr_qc.get("n_rows", 0)),
+                "n_valid_cov": int(lr_qc.get("n_valid_cov", 0)),
+                "n_mod": int(lr_qc.get("n_mod", 0)),
+                "n_canonical": int(lr_qc.get("n_canonical", 0)),
+                "n_other_mod": int(lr_qc.get("n_other_mod", 0)),
+                "n_delete": int(lr_qc.get("n_delete", 0)),
+                "n_fail": int(lr_qc.get("n_fail", 0)),
+                "n_diff": int(lr_qc.get("n_diff", 0)),
+                "n_nocall": int(lr_qc.get("n_nocall", 0)),
+                "mod_fail_rate": float(lr_qc.get("mod_fail_rate", float("nan"))),
+                "other_mod_rate": float(lr_qc.get("other_mod_rate", float("nan"))),
+                "mismatch_rate": float(lr_qc.get("mismatch_rate", float("nan"))),
+                "deletion_rate": float(lr_qc.get("deletion_rate", float("nan"))),
+                "nocall_rate": float(lr_qc.get("nocall_rate", float("nan"))),
+            }
+        )
+    if not rows:
+        return pl.DataFrame(schema=schema)
+    return pl.DataFrame(rows, schema=schema)

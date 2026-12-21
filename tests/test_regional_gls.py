@@ -74,7 +74,7 @@ def test_public_backend_runs_without_dmc_and_records_full_discovery(tmp_path):
     assert len(md.uns["dmr"]) == 0
     assert md.uns["dmr_params"]["selection_column"] == "maxT_pvalue"
     assert md.uns["dmr_candidates"]["maxT_pvalue"].min() >= .1
-    with pytest.raises(NotImplementedError, match="exchangeable"):
+    with pytest.raises(ValueError, match="not found in md.obs"):
         ep.tl.dmr(md, method="regional_gls", covariates=["batch"], tsv=False)
     md.store = str(tmp_path / "missing")
     with pytest.raises(ValueError, match="count store"):
