@@ -103,7 +103,7 @@ estimated for the `lr` and `glm` / `glm_contrast` tests:
 
 | Strategy | Description |
 |----------|-------------|
-| `"eb"` (default) | Smyth (2004) empirical-Bayes moderation: fits a scaled inverse-chi-square prior to the per-site Pearson residual dispersions via corrected log-chi-square moments (log-*F* moderation), shrinking per-site $\hat\phi_i$ toward the prior scale $\phi_0$ with prior degrees of freedom $d_0$. |
+| `"eb"` (default) | Coverage-aware, methylation-stratified, Phipson-robust Beta-Binomial empirical-Bayes moderation for `test="lr"`: estimates trimmed biological dispersion $\rho_0(\hat\pi)$ across methylation bins, accounts for per-site read-depth variation via exact Cochran/Kish weights (including one-group boundary sites), and reduces prior weight at upper-tail variance outliers (SNP/mQTL CpGs). (`glm` / `glm_contrast` continue to use Smyth log-*F* moderation.) |
 | `"site"` | Unmoderated per-site Pearson dispersion $\hat\phi_i = \chi^2_i / \text{df}_i$ (where $\text{df}_i = n_{\text{valid,case}} + n_{\text{valid,ctrl}} - 2$, e.g. 4 df at $n=3$ vs $3$). |
 | `"chrom"` | Single chromosome-pooled $\hat\phi$ shared across every site on the chromosome. |
 | `"shrink"` | James-Stein-style weighted average of per-site $\hat\phi_i$ toward the chromosome-pooled mean using a fixed pseudo-df weight (`4.0`). |
@@ -167,23 +167,33 @@ Additional optional columns:
   `qvalue_combined_reject`.
 - **`empirical_fdr=True`**: adds `empirical_pvalue` and `empirical_qvalue`.
 
-## DSS-Style Count Smoothing (Recommended)
+## Spatial Hybrid Smoothing (Default for `test="lr"`)
 
-`smoothing=True` is an option of the `lr` engine replicating
-`DMLfit.multiFactor(smoothing=TRUE)`: before the test, each sample's raw
-`(N_meth, coverage)` counts are replaced by a uniform-box moving average over
-the CpGs within `+/- smoothing_span_bp // 2` bp. Dispersion stays per-CpG.
-The default span of `500` bp matches DSS.
+`smoothing=True` is the **default** for `test="lr"` (disable with
+`smoothing=False` in Python or `--no-smoothing` on the CLI). In the same
+streaming pass over each sample, epykit computes per-sample tricube-weighted
+arcsine transforms over `+/- smoothing_span_bp // 2` bp (default span `500` bp),
+accumulates them with inverse-variance weighted Welford statistics, fits a
+depth- and methylation-trended Phipson-robust empirical-Bayes moderated *t*-test,
+applies a focal-site bleed guard (`raw_diff * sm_diff > 0` and
+`p_raw < 0.25`), and combines with the raw per-CpG LR test using the Cauchy
+combination test (Liu & Xie 2020).
+
+This preserves unbiased raw effect sizes (`mean_beta_*`, `meth_diff`,
+`log2_odds_ratio_pooled`) and CIs while recovering DMR-embedded CpGs at high
+precision, maintaining isolated-DMC power, and controlling null false positives
+under spatial co-methylation.
 
 ```python
-ep.tl.dmc(md, test="lr", smoothing=True, smoothing_span_bp=500)
+ep.tl.dmc(md, test="lr")                    # default: smoothing=True, span=500 bp
+ep.tl.dmc(md, test="lr", smoothing=False)   # strictly single-CpG robust BB-EB
 ```
 
-The smoothed run writes its own `DMCStore` (`.cache/dmc/lr_smooth/`), so it
-never collides with an unsmoothed run. Both knobs are recorded in
-`md.uns["dmc"]` and included in the `resumable=True` fingerprint (the span
-only while `smoothing=True`). Other engines and the `formula=` / `contrast=`
-path do not read these knobs.
+Smoothed and unsmoothed runs write separate `DMCStore` directories
+(`.cache/dmc/lr_smooth/` vs `.cache/dmc/lr/`), so they never collide. Both
+knobs are recorded in `md.uns["dmc"]` and included in the `resumable=True`
+fingerprint (the span only while `smoothing=True`). Other engines and the
+`formula=` / `contrast=` path do not read these knobs.
 
 ### Deprecated Smoothed-Input Mode (`use_smoothed=True`)
 
@@ -271,7 +281,7 @@ Parameters marked **keyword-only** must be passed by name.
 | `resumable` | bool | `False` | Keyword-only. Enable checkpoint/resume via `.epykit_manifest.json` |
 | `materialize` | bool | `True` | Keyword-only. Materialize full table onto `md.varm`; `False` keeps only streaming `DMCStore` |
 | `use_smoothed` | bool | `False` | Keyword-only. **Deprecated** BSmooth/Gaussian pseudo-count path (prefer `smoothing=True`) |
-| `smoothing` | bool | `False` | Keyword-only. DSS-style per-sample count smoothing for `test="lr"` |
+| `smoothing` | bool | `True` | Keyword-only. Spatial-correlation-exact tricube hybrid smoothing for `test="lr"`; pass `False` for strictly single-CpG inference |
 | `smoothing_span_bp` | int | `500` | Keyword-only. Full smoothing window in bp (used only when `smoothing=True`) |
 | `canonical_only` | bool | `False` | Keyword-only. Restrict auto-detected partitions to human-style canonical chromosomes |
 | `fdr_method` | str | `"fdr_bh"` | Keyword-only. Multiple-testing method: `"fdr_bh"`, `"fdr_by"`, `"fdr_tsbh"`, `"fdr_tsbky"`, `"fdr_storey"` |

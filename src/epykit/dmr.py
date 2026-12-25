@@ -1520,6 +1520,7 @@ def call_dmr_tile_based(
             coef_idx=coef_idx,
             backend=backend,
             n_workers=n_workers,
+            smoothing=False,
         )
 
     if len(tile_dmc) == 0:

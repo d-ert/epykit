@@ -44,7 +44,7 @@ from typing import Literal, overload
 import numpy as np
 import polars as pl
 from scipy import stats as sp_stats
-from scipy.special import digamma, polygamma
+from scipy.special import digamma, gammainc, polygamma
 
 from . import _cache
 from ._chroms import filter_canonical_logged
@@ -54,6 +54,7 @@ from ._dmc_store import DMCStore, _chrom_filename
 logger = logging.getLogger(__name__)
 
 _SMOOTH_BOX_NJIT_FN = None
+_TRICUBE_SMOOTH_1D_NJIT_FN = None
 
 _EMPTY_SCHEMA = {
     "chrom": pl.Utf8,
@@ -123,7 +124,7 @@ def _dmc_input_signature(
     """
     msp = Path(methylstore_path).resolve()
     fields: list[tuple[str, str]] = [
-        ("variance_revision", "2026-10-log-moment-eb-v3"),
+        ("variance_revision", "2026-12-bb-robust-eb-spatial-v4"),
         ("support_schema_revision", "2026-10-09-observed-replicates-v1"),
         ("store", str(msp)),
         ("case", ",".join(samples_case)),
@@ -444,6 +445,19 @@ def _score_init(
     )
 
 
+def _score_init_with_n2(
+    n: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Allocate quasi-binomial accumulators including ``sum_n2 = sum_j n_ij^2``."""
+    return (
+        np.zeros(n, dtype=np.float64),
+        np.zeros(n, dtype=np.float64),
+        np.zeros(n, dtype=np.float64),
+        np.zeros(n, dtype=np.float64),
+        np.zeros(n, dtype=np.int32),
+    )
+
+
 def _score_update(
     sum_n: np.ndarray,
     sum_m: np.ndarray,
@@ -451,6 +465,7 @@ def _score_update(
     n_valid: np.ndarray,
     meth: np.ndarray,
     cov: np.ndarray,
+    sum_n2: np.ndarray | None = None,
 ) -> None:
     """Fold one sample's (meth, coverage) arrays into the accumulators."""
     cov_f = cov.astype(np.float64, copy=False)
@@ -459,6 +474,8 @@ def _score_update(
 
     sum_n += cov_f
     sum_m += meth_f
+    if sum_n2 is not None:
+        sum_n2 += cov_f * cov_f
     # m^2 / n; zero contribution where the sample has no coverage.
     with np.errstate(invalid="ignore", divide="ignore"):
         sum_m2n += np.where(valid, meth_f * meth_f / np.maximum(cov_f, 1.0), 0.0)
@@ -643,6 +660,378 @@ def _smyth_eb_moderation(
     return np.maximum(phi_mod, min_dispersion), df_mod, d0, phi0
 
 
+def _tricube_smooth_1d_py(
+    pos: np.ndarray,
+    meth: np.ndarray,
+    cov: np.ndarray,
+    half: int,
+    n: int,
+    out_y: np.ndarray,
+    out_w: np.ndarray,
+) -> None:
+    """Two-pointer sweep for per-sample tricube-weighted arcsine smoothing."""
+    lo = 0
+    hi = 0
+    inv_h = 1.0 / float(half)
+    for i in range(n):
+        anchor = pos[i]
+        while lo < n and (anchor - pos[lo]) > half:
+            lo += 1
+        if hi < lo:
+            hi = lo
+        while hi < n and (pos[hi] - anchor) <= half:
+            hi += 1
+        wm = 0.0
+        wn = 0.0
+        for k in range(lo, hi):
+            nk = cov[k]
+            if nk > 0.0:
+                u = abs(pos[k] - anchor) * inv_h
+                t = 1.0 - u * u * u
+                w = t * t * t
+                wm += w * meth[k]
+                wn += w * nk
+        if wn > 0.0:
+            p = (wm + 0.05) / (wn + 0.1)
+            out_y[i] = np.arcsin(2.0 * p - 1.0)
+            out_w[i] = wn
+
+
+def _tricube_smooth_1d_make_njit():
+    """Build and cache the numba-compiled tricube smoothing kernel."""
+    global _TRICUBE_SMOOTH_1D_NJIT_FN
+    if _TRICUBE_SMOOTH_1D_NJIT_FN is not None:
+        return _TRICUBE_SMOOTH_1D_NJIT_FN
+    try:
+        from numba import njit
+    except ImportError:
+        njit = None
+    if njit is not None:
+        _TRICUBE_SMOOTH_1D_NJIT_FN = njit(cache=True)(_tricube_smooth_1d_py)
+    else:
+        _TRICUBE_SMOOTH_1D_NJIT_FN = _tricube_smooth_1d_py
+    return _TRICUBE_SMOOTH_1D_NJIT_FN
+
+
+def _tricube_smooth_1d(
+    meth: np.ndarray,
+    cov: np.ndarray,
+    positions: np.ndarray,
+    window_bp: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Per-sample tricube-weighted arcsine transform over ``+/- window_bp // 2`` bp."""
+    n = positions.shape[0]
+    out_y = np.full(n, np.nan, dtype=np.float64)
+    out_w = np.zeros(n, dtype=np.float64)
+    if n == 0 or window_bp <= 0:
+        return out_y, out_w
+    half = max(int(window_bp) // 2, 1)
+    pos = np.asarray(positions, dtype=np.int64)
+    meth_f = np.asarray(meth, dtype=np.float64)
+    cov_f = np.asarray(cov, dtype=np.float64)
+    kernel = _tricube_smooth_1d_make_njit()
+    kernel(pos, meth_f, cov_f, half, n, out_y, out_w)
+    return out_y, out_w
+
+
+def _wwelford_init(
+    n: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Allocate inverse-variance weighted Welford accumulators for n sites."""
+    return (
+        np.zeros(n, dtype=np.float64),  # sum of sample precision weights
+        np.zeros(n, dtype=np.float64),  # weighted mean
+        np.zeros(n, dtype=np.float64),  # weighted sum of squared deviations
+        np.zeros(n, dtype=np.int32),  # valid sample count
+    )
+
+
+def _wwelford_update(
+    w_sum: np.ndarray,
+    w_mean: np.ndarray,
+    w_M2: np.ndarray,
+    n_valid: np.ndarray,
+    y_s: np.ndarray,
+    w_s: np.ndarray,
+    sum_W: np.ndarray,
+    cnt_W: np.ndarray,
+    alpha_w: float = 0.08,
+) -> None:
+    """Fold one sample's smoothed ``(y_s, w_s)`` into weighted Welford accumulators."""
+    valid = np.isfinite(y_s) & (w_s > 0.0)
+    if not np.any(valid):
+        return
+    with np.errstate(invalid="ignore", divide="ignore"):
+        u = np.where(valid, 1.0 / (1.0 / np.maximum(w_s, 1e-6) + alpha_w), 0.0)
+        w_new = w_sum + u
+        y_safe = np.where(valid, y_s, 0.0)
+        delta = np.where(valid, y_safe - w_mean, 0.0)
+        w_mean_new = np.where(
+            valid & (w_new > 0.0),
+            w_mean + (u / np.maximum(w_new, 1e-30)) * delta,
+            w_mean,
+        )
+        delta2 = np.where(valid, y_safe - w_mean_new, 0.0)
+        w_M2 += np.where(valid, u * delta * delta2, 0.0)
+    w_sum[:] = w_new
+    w_mean[:] = w_mean_new
+    n_valid += valid.astype(np.int32)
+    sum_W += np.where(valid, w_s, 0.0)
+    cnt_W += valid.astype(np.int32)
+
+
+def _winsorized_eb_d0(
+    z_res: np.ndarray,
+    df_u: np.ndarray,
+    tail_p: float = 0.05,
+    d0_max: float = 100.0,
+) -> float:
+    """Estimate inverse-chi-square prior df via Winsorized log-chi2 moments."""
+    if z_res.size < 20 or df_u.size == 0:
+        return float(d0_max)
+    lo, hi = np.quantile(z_res, [tail_p, 1.0 - tail_p])
+    zw = np.clip(z_res, lo, hi)
+    d_med = max(float(np.median(df_u)), 1.0)
+    u = np.linspace(tail_p, 1.0 - tail_p, 401)
+    q = np.log(sp_stats.chi2.ppf(u, d_med) / d_med)
+    w_mean = (1.0 - 2.0 * tail_p) * float(np.mean(q)) + tail_p * float(q[0] + q[-1])
+    w_var_chi2 = (1.0 - 2.0 * tail_p) * float(np.mean((q - w_mean) ** 2)) + tail_p * float(
+        (q[0] - w_mean) ** 2 + (q[-1] - w_mean) ** 2
+    )
+    obs_wvar = float(np.var(zw, ddof=1))
+    scale_back = float(polygamma(1, d_med / 2.0)) / max(w_var_chi2, 1e-6)
+    excess = max((obs_wvar - w_var_chi2) * scale_back, 0.0)
+    if excess <= 1e-4:
+        return float(d0_max)
+    d0_half = 0.5 + 1.0 / excess
+    for _ in range(30):
+        tri = float(polygamma(1, d0_half))
+        tet = float(polygamma(2, d0_half))
+        if tet == 0.0 or not np.isfinite(tri) or not np.isfinite(tet):
+            break
+        next_half = max(d0_half - (tri - excess) / tet, 0.5)
+        if abs(next_half - d0_half) <= 1e-10 * d0_half:
+            d0_half = next_half
+            break
+        d0_half = next_half
+    return float(np.clip(2.0 * d0_half, 1.0, d0_max))
+
+
+def _cauchy_combine_two(
+    p1: np.ndarray,
+    p2: np.ndarray,
+    w1: float = 0.5,
+    w2: float = 0.5,
+) -> np.ndarray:
+    """Liu & Xie (2020) Cauchy combination test for two correlated p-value arrays."""
+
+    def _cauchy_term(p: np.ndarray) -> np.ndarray:
+        p_c = np.clip(p, 1e-300, 1.0 - 1e-15)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            return np.where(p_c < 1e-12, 1.0 / (np.pi * p_c), np.tan((0.5 - p_c) * np.pi))
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        t_stat = w1 * _cauchy_term(p1) + w2 * _cauchy_term(p2)
+        combined = np.where(t_stat > 1e12, 1.0 / (np.pi * t_stat), 0.5 - np.arctan(t_stat) / np.pi)
+    combined = np.clip(combined, 0.0, 1.0)
+    both = np.isfinite(p1) & np.isfinite(p2)
+    return np.where(both, combined, np.where(np.isfinite(p1), p1, p2))
+
+
+def _bb_robust_eb_dispersion(
+    chi_sum: np.ndarray,
+    df_case: np.ndarray,
+    df_ctrl: np.ndarray,
+    df_i: np.ndarray,
+    df_i_safe: np.ndarray,
+    sites_dispers: np.ndarray,
+    sn_case: np.ndarray,
+    sn_ctrl: np.ndarray,
+    sn2_case: np.ndarray,
+    sn2_ctrl: np.ndarray,
+    sm_total: np.ndarray,
+    sn_total: np.ndarray,
+    *,
+    min_dispersion: float = 1.0,
+    min_disp_sites: int = 100,
+    d0: float = 10.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Coverage-aware, mean-stratified, Phipson-robust Beta-Binomial EB dispersion."""
+    with np.errstate(invalid="ignore", divide="ignore"):
+        w_case = np.where(
+            df_case > 0.0,
+            np.maximum(sn_case - sn2_case / np.maximum(sn_case, 1.0) - df_case, 0.0),
+            0.0,
+        )
+        w_ctrl = np.where(
+            df_ctrl > 0.0,
+            np.maximum(sn_ctrl - sn2_ctrl / np.maximum(sn_ctrl, 1.0) - df_ctrl, 0.0),
+            0.0,
+        )
+        w_bb = w_case + w_ctrl
+        c_minus_1 = np.where(df_i > 0.0, w_bb / df_i_safe, 0.0)
+        pi_pool = np.where(sn_total > 0.0, sm_total / np.maximum(sn_total, 1.0), np.nan)
+        c_contrast = np.maximum(
+            0.0,
+            np.where(
+                sn_total > 0.0,
+                (
+                    sn_ctrl * (sn2_case / np.maximum(sn_case, 1.0))
+                    + sn_case * (sn2_ctrl / np.maximum(sn_ctrl, 1.0))
+                )
+                / np.maximum(sn_total, 1.0)
+                - 1.0,
+                0.0,
+            ),
+        )
+
+    usable = sites_dispers & (w_bb > 0.0)
+    if int(usable.sum()) >= min_disp_sites:
+        rho0_global = max(
+            0.0,
+            float((chi_sum[usable].sum() - df_i[usable].sum()) / max(w_bb[usable].sum(), 1.0)),
+        )
+    else:
+        rho0_global = 0.0
+
+    bins = np.array([0.0, 0.05, 0.15, 0.30, 0.50, 0.70, 0.85, 0.95, 1.01])
+    b_idx = np.clip(np.digitize(np.nan_to_num(pi_pool, nan=0.5), bins) - 1, 0, len(bins) - 2)
+    rho0_bin = np.full(len(bins) - 1, rho0_global, dtype=np.float64)
+    for b in range(len(bins) - 1):
+        mb = usable & (b_idx == b)
+        if int(mb.sum()) >= 200:
+            r_b = chi_sum[mb] / df_i_safe[mb]
+            keep_b = r_b <= float(np.quantile(r_b, 0.95))
+            d_b = max(float(np.median(df_i[mb])), 1.0)
+            q95 = float(sp_stats.chi2.ppf(0.95, d_b))
+            trim_factor = float(gammainc(d_b / 2.0 + 1.0, q95 / 2.0) / 0.95)
+            df_keep_sum = float(df_i[mb][keep_b].sum())
+            if df_keep_sum > 0.0:
+                phi_trim = float(chi_sum[mb][keep_b].sum()) / df_keep_sum / max(trim_factor, 0.5)
+                c_b = float(w_bb[mb][keep_b].sum()) / df_keep_sum
+                rho0_bin[b] = max(0.0, (phi_trim - 1.0) / max(c_b, 1.0))
+
+    rho0_site = rho0_bin[b_idx]
+    phi0_site = np.maximum(min_dispersion, 1.0 + c_minus_1 * rho0_site)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        p_out = np.where(
+            sites_dispers,
+            sp_stats.chi2.sf(chi_sum / np.maximum(phi0_site, 1.0), df_i_safe),
+            1.0,
+        )
+        d0_i = np.where(p_out < 0.05, d0 * (p_out / 0.05) ** 2, d0)
+        phi_post_obs = np.where(
+            sites_dispers,
+            (chi_sum + d0_i * phi0_site) / np.maximum(df_i + d0_i, 1e-9),
+            phi0_site,
+        )
+        rho_post = np.where(
+            c_minus_1 > 0.0,
+            np.maximum(0.0, (phi_post_obs - 1.0) / np.maximum(c_minus_1, 1e-12)),
+            rho0_site,
+        )
+    phi_eff = np.maximum(np.maximum(min_dispersion, 1.0 + c_contrast * rho_post), phi_post_obs)
+    df_phi = np.where(sites_dispers, df_i + d0_i, d0)
+    median_c = float(np.median(c_minus_1[usable])) if int(usable.sum()) > 0 else 0.0
+    phi_hat_summary = float(max(min_dispersion, 1.0 + rho0_global * median_c))
+    return phi_eff, df_phi, p_out, phi_hat_summary
+
+
+def _finalize_smoothed_moderated_t(
+    ws_case: np.ndarray,
+    wm_case: np.ndarray,
+    wM2_case: np.ndarray,
+    nvs_case: np.ndarray,
+    ws_ctrl: np.ndarray,
+    wm_ctrl: np.ndarray,
+    wM2_ctrl: np.ndarray,
+    nvs_ctrl: np.ndarray,
+    sum_W: np.ndarray,
+    cnt_W: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute depth/methylation-trended robust EB moderated-t p-values."""
+    n = ws_case.shape[0]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        m_case = np.where(ws_case > 0.0, wm_case, np.nan)
+        m_ctrl = np.where(ws_ctrl > 0.0, wm_ctrl, np.nan)
+        sm_diff = m_case - m_ctrl
+        df_s = np.maximum(nvs_case - 1, 0).astype(np.float64) + np.maximum(
+            nvs_ctrl - 1, 0
+        ).astype(np.float64)
+        df_s_safe = np.maximum(df_s, 1.0)
+        s2 = np.where(df_s > 0.0, (wM2_case + wM2_ctrl) / df_s_safe, np.nan)
+        var_factor = np.where(
+            (ws_case > 0.0) & (ws_ctrl > 0.0),
+            1.0 / np.maximum(ws_case, 1e-12) + 1.0 / np.maximum(ws_ctrl, 1e-12),
+            np.nan,
+        )
+        mean_W = np.where(cnt_W > 0, sum_W / np.maximum(cnt_W, 1), 0.0)
+        mean_y = 0.5 * (m_case + m_ctrl)
+
+    usable = (df_s > 0.0) & np.isfinite(s2) & (s2 > 1e-12) & (nvs_case >= 2) & (nvs_ctrl >= 2)
+    n_usable = int(usable.sum())
+    if n_usable < 20:
+        return np.full(n, np.nan, dtype=np.float64), sm_diff
+
+    z = np.log(s2[usable]) - (digamma(df_s[usable] / 2.0) - np.log(df_s[usable] / 2.0))
+    if n_usable >= 200:
+        mw = np.maximum(mean_W, 0.1)
+        my = np.nan_to_num(mean_y, nan=0.0)
+        cy = np.cos(np.clip(my, -1.57, 1.57))
+        x_tr = np.column_stack([np.ones(n), np.log(mw), 1.0 / (mw + 2.0), cy, cy * cy, my])
+        coef, *_ = np.linalg.lstsq(x_tr[usable], z, rcond=None)
+        prior_log = x_tr @ coef
+    else:
+        prior_log = np.full(n, float(np.mean(z)), dtype=np.float64)
+
+    z_res = z - prior_log[usable]
+    d0_s = _winsorized_eb_d0(z_res, df_s[usable], tail_p=0.05)
+    s02 = np.exp(prior_log + float(digamma(d0_s / 2.0) - np.log(d0_s / 2.0)))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = np.where(usable, s2 / np.maximum(s02, 1e-12), 1.0)
+        p_out = np.where(usable, sp_stats.f.sf(ratio, df_s_safe, d0_s), 1.0)
+        d0_si = np.where(p_out < 0.05, d0_s * (p_out / 0.05) ** 2, d0_s)
+        s2_post = np.where(usable, (df_s * s2 + d0_si * s02) / (df_s + d0_si), s02)
+        df_post = np.where(usable, df_s + d0_si, d0_s)
+        se = np.sqrt(s2_post * var_factor)
+        t_stat = np.where(usable & np.isfinite(se) & (se > 0.0), sm_diff / se, np.nan)
+        p_sm = 2.0 * sp_stats.t.sf(np.abs(t_stat), df_post)
+    return p_sm, sm_diff
+
+
+def _combine_smoothed_lr_pvalues(
+    pvals_raw: np.ndarray,
+    pi_case: np.ndarray,
+    pi_ctrl: np.ndarray,
+    ws_case: np.ndarray,
+    wm_case: np.ndarray,
+    wM2_case: np.ndarray,
+    nvs_case: np.ndarray,
+    ws_ctrl: np.ndarray,
+    wm_ctrl: np.ndarray,
+    wM2_ctrl: np.ndarray,
+    nvs_ctrl: np.ndarray,
+    sum_W: np.ndarray,
+    cnt_W: np.ndarray,
+) -> np.ndarray:
+    """Apply focal bleed guard and Cauchy-combine smoothed moderated-t with raw LR."""
+    pvals_sm, sm_diff = _finalize_smoothed_moderated_t(
+        ws_case, wm_case, wM2_case, nvs_case, ws_ctrl, wm_ctrl, wM2_ctrl, nvs_ctrl, sum_W, cnt_W
+    )
+    raw_diff = pi_case - pi_ctrl
+    with np.errstate(invalid="ignore"):
+        focal_agree = (
+            np.isfinite(raw_diff)
+            & np.isfinite(sm_diff)
+            & ((raw_diff * sm_diff) > 0.0)
+            & np.isfinite(pvals_raw)
+            & (pvals_raw < 0.25)
+        )
+    pvals_sm_gated = np.where(focal_agree, pvals_sm, 1.0)
+    combined = _cauchy_combine_two(pvals_sm_gated, pvals_raw, 0.5, 0.5)
+    return np.where(np.isfinite(pvals_raw), combined, np.nan)
+
+
 def _score_finalize(
     sn_case: np.ndarray,
     sm_case: np.ndarray,
@@ -661,6 +1050,8 @@ def _score_finalize(
     reference: str = "adaptive",
     sep_fallback: bool = False,
     sep_threshold: float = 0.9,
+    sn2_case: np.ndarray | None = None,
+    sn2_ctrl: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]:
     """Compute per-site score p-values with McCullagh-Nelder overdispersion.
 
@@ -786,7 +1177,14 @@ def _score_finalize(
         chi_ctrl = np.where(den_ctrl > 0, num_ctrl / den_ctrl, 0.0)
 
     sites_both = (sn_case > 0) & (sn_ctrl > 0) & (nv_case > 0) & (nv_ctrl > 0)
-    sites_dispers = sites_both & (den_case > 0) & (den_ctrl > 0)
+    # Include the non-boundary group's Pearson contribution even when the other
+    # group is fixed at 0% or 100% methylated (one-group boundary sites).
+    df_case = np.where((nv_case > 1) & (den_case > 0), nv_case.astype(np.float64) - 1.0, 0.0)
+    df_ctrl = np.where((nv_ctrl > 1) & (den_ctrl > 0), nv_ctrl.astype(np.float64) - 1.0, 0.0)
+    df_i = df_case + df_ctrl
+    df_i_safe = np.where(df_i > 0, df_i, 1.0)
+    sites_dispers = sites_both & (df_i > 0)
+    chi_sum = chi_case + chi_ctrl
 
     # --- Chromosome-pooled phi (always computed; used directly in "chrom"
     #     mode, used as the shrinkage anchor in "shrink" mode, logged
@@ -808,9 +1206,9 @@ def _score_finalize(
         df_chrom = 1.0
     else:
         n_obs = int(nv_case[sites_dispers].sum() + nv_ctrl[sites_dispers].sum())
-        df_chrom = float(max(n_obs - 2 * n_disp, 1))
+        df_chrom = float(max(df_i[sites_dispers].sum(), 1.0))
 
-        pearson_sum = float(chi_case[sites_dispers].sum() + chi_ctrl[sites_dispers].sum())
+        pearson_sum = float(chi_sum[sites_dispers].sum())
         phi_raw = pearson_sum / df_chrom
         phi_hat = float(max(min_dispersion, phi_raw))
 
@@ -826,14 +1224,14 @@ def _score_finalize(
             dispersion,
         )
 
+    sn_total = sn_case + sn_ctrl
+    sm_total = sm_case + sm_ctrl
+    p_out_eb: np.ndarray | None = None
+
     # --- Per-site Pearson dispersion phi_i (only used when needed) ---------
     if dispersion in ("site", "shrink", "eb"):
-        # df_i = (replicates_case + replicates_ctrl) - 2 fitted proportions.
-        # At a typical n=3 per group this is 4.
-        df_i = (nv_case + nv_ctrl).astype(np.float64) - 2.0
-        df_i_safe = np.where(df_i > 0, df_i, 1.0)
         with np.errstate(invalid="ignore", divide="ignore"):
-            phi_site = (chi_case + chi_ctrl) / df_i_safe
+            phi_site = chi_sum / df_i_safe
 
         # Sites with zero dispersion contribution (perfect fit OR degenerate
         # variance term) cannot inform phi_i. Apply the floor; the
@@ -843,35 +1241,45 @@ def _score_finalize(
 
         if dispersion == "site":
             phi_eff = phi_site
-            # Per-site phi is estimated from this site's 4 df Pearson sum.
             df_phi = df_i_safe.copy()
         elif dispersion == "eb":
-            valid_phi = sites_dispers & (df_i > 0)
-            phi_eff, df_phi, w_eb, phi_hat = _smyth_eb_moderation(
-                chi_case + chi_ctrl,
+            if sn2_case is None:
+                sn2_case = np.where(
+                    nv_case > 0, sn_case * sn_case / np.maximum(nv_case, 1.0), 0.0
+                )
+            if sn2_ctrl is None:
+                sn2_ctrl = np.where(
+                    nv_ctrl > 0, sn_ctrl * sn_ctrl / np.maximum(nv_ctrl, 1.0), 0.0
+                )
+            phi_eff, df_phi, p_out_eb, phi_hat = _bb_robust_eb_dispersion(
+                chi_sum,
+                df_case,
+                df_ctrl,
+                df_i,
                 df_i_safe,
-                valid_phi,
+                sites_dispers,
+                sn_case,
+                sn_ctrl,
+                sn2_case,
+                sn2_ctrl,
+                sm_total,
+                sn_total,
                 min_dispersion=min_dispersion,
                 min_disp_sites=min_disp_sites,
             )
             logger.info(
-                "%s: log-F EB d0=%.2f, phi0=%.3f over %d sites.",
+                "%s: robust BB-EB summary phi = %.3f over %s sites (%s outliers).",
                 chrom_name,
-                w_eb,
                 phi_hat,
-                int(valid_phi.sum()),
+                f"{n_disp:,}",
+                f"{int((p_out_eb < 0.05).sum()):,}",
             )
         else:  # "shrink": James-Stein-style weighted average toward chrom mean
-            # phi_shrunk_i = (df_i * phi_site_i + w * phi_chrom) / (df_i + w)
             w = float(shrink_pseudo_df)
             num = df_i_safe * phi_site + w * phi_hat
             den = df_i_safe + w
             phi_eff = np.maximum(num / den, min_dispersion)
-            # Where the per-site estimator was unusable, fall back to the
-            # chromosome value rather than the floor.
             phi_eff = np.where(sites_dispers & (df_i > 0), phi_eff, phi_hat)
-            # Weighted-average phi has effective df = (df_i + shrink_pseudo_df).
-            # Where we fell back to phi_chrom, the df is the chrom-pool df.
             df_phi = np.where(
                 sites_dispers & (df_i > 0),
                 df_i_safe + w,
@@ -879,16 +1287,12 @@ def _score_finalize(
             )
     else:  # "chrom"
         phi_eff = np.full_like(sn_case, phi_hat, dtype=np.float64)
-        # Chromosome-pooled phi is estimated from the whole chrom's Pearson sum,
-        # so df_phi here is df_chrom (often >> 1e5, making F(1, df_phi) -> chi^2(1)).
         df_phi = np.full_like(sn_case, max(df_chrom, 1.0), dtype=np.float64)
 
     # --- Test for H0: pi_case = pi_ctrl --------------------------------------
     # Both the score and LR statistics use the same per-group sufficient
     # statistics (sn_*, sm_*) and the same dispersion phi_eff. They differ
     # only in functional form; both are referenced to chi^2_1 asymptotically.
-    sn_total = sn_case + sn_ctrl
-    sm_total = sm_case + sm_ctrl
     with np.errstate(invalid="ignore", divide="ignore"):
         pi_pool = np.where(sn_total > 0, sm_total / sn_total, np.nan)
         pi_pool_safe = np.clip(pi_pool, eps, 1.0 - eps)
@@ -931,20 +1335,23 @@ def _score_finalize(
         chi2_stat = np.where(var_U_bin > 0, chi2_stat, np.nan)
 
     # --- Reference distribution -> p-value ---------------------------------
-    # Per-site adaptive switch: F(1, df_phi) where the dispersion phi cleared
-    # the min-dispersion floor (phi > 1, i.e. real overdispersion signal),
-    # chi^2(1) where phi was clamped to 1. F handles the overdispersed sites;
-    # chi^2 handles the ones where the quasi-binomial collapses to a binomial.
-    #
-    # Use estimated dispersion degrees of freedom, with a numerical minimum
-    # of one. The legacy hard floor of 50 overstated small-sample information.
-    if reference in {"adaptive", "F"}:
+    if reference == "chi2":
+        pvals = sp_stats.chi2.sf(chi2_stat, df=1)
+    elif reference == "F":
         from ._glm import _f_survival
 
         df_phi_floored = np.maximum(df_phi, DF_PHI_FLOOR)
         pvals = _f_survival(chi2_stat, 1, df_phi_floored)
-    else:  # "chi2"
-        pvals = sp_stats.chi2.sf(chi2_stat, df=1)
+    else:  # "adaptive"
+        from ._glm import _f_survival
+
+        df_phi_floored = np.maximum(df_phi, DF_PHI_FLOOR)
+        p_f = _f_survival(chi2_stat, 1, df_phi_floored)
+        p_chi2 = sp_stats.chi2.sf(chi2_stat, df=1)
+        if p_out_eb is not None:
+            pvals = np.where(p_out_eb < 0.05, p_f, p_chi2)
+        else:
+            pvals = np.where(phi_eff > min_dispersion, p_f, p_chi2)
 
     degenerate = ~sites_both | np.isnan(chi2_stat) | (var_U_bin <= 0)
     pvals = np.where(degenerate, np.nan, pvals)
@@ -1482,54 +1889,50 @@ def _run_fisher(inp: EngineInput) -> EngineResult:
 
 
 def _run_lr(inp: EngineInput) -> EngineResult:
-    """Quasi-binomial likelihood-ratio test with McCullagh-Nelder overdispersion.
+    """Quasi-binomial likelihood-ratio test with robust Beta-Binomial EB dispersion.
 
-    Streams the (sn, sm, sm^2/n, nv) accumulators per group and hands them
-    to ``_score_finalize`` with ``statistic="lr"``.
+    Streams the raw ``(sn, sm, sm^2/n, sn^2, nv)`` accumulators per group and
+    hands them to ``_score_finalize`` with ``statistic="lr"`` so effect sizes,
+    CIs, and support counts always reflect unbiased per-CpG observations.
 
-    DSS-style smoothing (``smoothing=True``) replicates
-    ``DMLfit.multiFactor(smoothing=TRUE)``: for each sample, the raw
-    (meth, cov) counts are replaced by a uniform-box moving average over
-    CpGs within +/-smoothing_span_bp//2 bp before they hit the accumulators.
-    The kernel matches DSS's smooth.chr / nitem_bin / windowFilter exactly.
-    Counts stay float for accumulator precision.
+    When ``smoothing=True`` (the default), the same single streaming pass also
+    accumulates per-sample tricube-weighted arcsine transforms over
+    ``+/- smoothing_span_bp // 2`` bp into inverse-variance weighted Welford
+    accumulators. Final p-values combine the focal-gated spatial moderated-t
+    test with the raw LR test via the Cauchy combination test (Liu & Xie 2020),
+    recovering DMR-embedded CpGs while preserving isolated-DMC sensitivity and
+    exact spatial-correlation variance control.
     """
     n_sites = inp.n_sites
     canonical_pos = inp.canonical_pos
     w_case = _welford_init(n_sites)
     w_ctrl = _welford_init(n_sites)
-    sn_case, sm_case, sm2n_case, nv_case = _score_init(n_sites)
-    sn_ctrl, sm_ctrl, sm2n_ctrl, nv_ctrl = _score_init(n_sites)
-    chrom_positions = canonical_pos.to_series().to_numpy() if inp.smoothing else None
+    sn_case, sm_case, sm2n_case, sn2_case, nv_case = _score_init_with_n2(n_sites)
+    sn_ctrl, sm_ctrl, sm2n_ctrl, sn2_ctrl, nv_ctrl = _score_init_with_n2(n_sites)
+    use_spatial = bool(inp.smoothing) and inp.smoothing_span_bp > 0
+    chrom_positions = canonical_pos.to_series().to_numpy() if use_spatial else None
+    if use_spatial:
+        ws_case, wm_case, wM2_case, nvs_case = _wwelford_init(n_sites)
+        ws_ctrl, wm_ctrl, wM2_ctrl, nvs_ctrl = _wwelford_init(n_sites)
+        sum_W = np.zeros(n_sites, dtype=np.float64)
+        cnt_W = np.zeros(n_sites, dtype=np.int32)
 
     for sample in inp.samples_case:
         meth, cov = _load_sample_chrom(inp.methylstore_path, inp.chrom, sample, canonical_pos)
-        if inp.smoothing:
-            meth, cov = _smooth_sample_counts_box(
-                meth,
-                cov,
-                chrom_positions,
-                inp.smoothing_span_bp,
-            )
-        _score_update(sn_case, sm_case, sm2n_case, nv_case, meth, cov)
-        # Welford accumulators are also updated so that the finalizer's
-        # n_valid_case guard sees the same per-site sample count. The Welford
-        # mean is overwritten below with the coverage-weighted score-test
-        # equivalent, so its post-update value is irrelevant.
+        _score_update(sn_case, sm_case, sm2n_case, nv_case, meth, cov, sum_n2=sn2_case)
         _welford_update(*w_case, meth, cov)
+        if use_spatial and chrom_positions is not None:
+            y_s, w_s = _tricube_smooth_1d(meth, cov, chrom_positions, inp.smoothing_span_bp)
+            _wwelford_update(ws_case, wm_case, wM2_case, nvs_case, y_s, w_s, sum_W, cnt_W)
         del meth, cov
 
     for sample in inp.samples_control:
         meth, cov = _load_sample_chrom(inp.methylstore_path, inp.chrom, sample, canonical_pos)
-        if inp.smoothing:
-            meth, cov = _smooth_sample_counts_box(
-                meth,
-                cov,
-                chrom_positions,
-                inp.smoothing_span_bp,
-            )
-        _score_update(sn_ctrl, sm_ctrl, sm2n_ctrl, nv_ctrl, meth, cov)
+        _score_update(sn_ctrl, sm_ctrl, sm2n_ctrl, nv_ctrl, meth, cov, sum_n2=sn2_ctrl)
         _welford_update(*w_ctrl, meth, cov)
+        if use_spatial and chrom_positions is not None:
+            y_s, w_s = _tricube_smooth_1d(meth, cov, chrom_positions, inp.smoothing_span_bp)
+            _wwelford_update(ws_ctrl, wm_ctrl, wM2_ctrl, nvs_ctrl, y_s, w_s, sum_W, cnt_W)
         del meth, cov
 
     pvals, log2_ors, pi_case, pi_ctrl, _phi_hat, phi_eff, df_phi = _score_finalize(
@@ -1547,13 +1950,28 @@ def _run_lr(inp: EngineInput) -> EngineResult:
         reference=inp.reference,
         sep_fallback=inp.sep_fallback,
         sep_threshold=inp.sep_threshold,
+        sn2_case=sn2_case,
+        sn2_ctrl=sn2_ctrl,
     )
 
+    if use_spatial:
+        pvals = _combine_smoothed_lr_pvalues(
+            pvals,
+            pi_case,
+            pi_ctrl,
+            ws_case,
+            wm_case,
+            wM2_case,
+            nvs_case,
+            ws_ctrl,
+            wm_ctrl,
+            wM2_ctrl,
+            nvs_ctrl,
+            sum_W,
+            cnt_W,
+        )
+
     # Coverage-weighted (= pooled MLE) group methylation for output.
-    # Overwrite Welford's unweighted means with the score-test equivalents
-    # so the finalizer reports the values consistent with the test's math.
-    # nv_case / nv_ctrl from the score path agree with Welford's n_valid by
-    # construction, so those are not overwritten.
     mean_case, mean_ctrl = w_case[0], w_ctrl[0]
     mean_case[:] = np.where(np.isnan(pi_case), 0.0, pi_case)
     mean_ctrl[:] = np.where(np.isnan(pi_ctrl), 0.0, pi_ctrl)
@@ -1563,14 +1981,7 @@ def _run_lr(inp: EngineInput) -> EngineResult:
         log2_ors=log2_ors,
         welford_case=w_case,
         welford_ctrl=w_ctrl,
-        # Pooled counts for the Newcombe CI (P1-3): sn = pooled coverage,
-        # sm = pooled methylated reads, summed across samples.
         pooled_counts=(sm_case, sn_case, sm_ctrl, sn_ctrl),
-        # Share the test's variance model with the CI: per-site dispersion
-        # and its df (pre-floored to DF_PHI_FLOOR, matching the adaptive
-        # F(1, df_phi) reference the p-value uses). Without this the CI is
-        # an anti-conservatively narrow binomial interval next to an
-        # overdispersion-aware p-value (M1).
         phi_eff=phi_eff,
         df_phi=np.maximum(df_phi, DF_PHI_FLOOR),
     )
@@ -1878,7 +2289,7 @@ def _process_one_chromosome(
     samples_all_ordered: list[str] | None = None,
     group_labels_per_sample: list[str] | None = None,
     glm_backend: str = "cpu",
-    smoothing: bool = False,
+    smoothing: bool = True,
     smoothing_span_bp: int = 500,
     sep_fallback: bool = False,
     sep_threshold: float = 0.9,
@@ -2264,7 +2675,7 @@ def process_chromosomes_dmc(
     glm_backend: str = "cpu",
     out_dir: str | Path | None = None,
     return_store: bool = False,
-    smoothing: bool = False,
+    smoothing: bool = True,
     smoothing_span_bp: int = 500,
     sep_fallback: bool = False,
     sep_threshold: float = 0.9,
@@ -2302,12 +2713,15 @@ def process_chromosomes_dmc(
         list takes precedence. The resolved list is part of the DMC cache
         signature. Default False keeps every partition.
     smoothing, smoothing_span_bp : bool, int
-        DSS-style per-sample count smoothing for the ``"lr"`` engine: each
-        sample's raw counts are replaced by a uniform-box average over the
-        CpGs within ``+/-smoothing_span_bp // 2`` bp before they reach the
-        accumulators. The other engines do not read these knobs; the
-        high-level ``tl.dmc`` records them and the CLI refuses them for
-        engines that do not consume them.
+        Spatial-correlation-exact hybrid smoothing for the ``"lr"`` engine
+        (default ``True``): accumulates per-sample tricube-weighted arcsine
+        transforms over ``+/- smoothing_span_bp // 2`` bp into inverse-variance
+        weighted Welford accumulators, runs a depth/methylation-trended
+        Phipson-robust EB moderated-t test, applies a focal bleed guard, and
+        combines with the raw per-CpG LR test via the Cauchy combination test.
+        Raw effect sizes (``mean_beta_*``, ``meth_diff``,
+        ``log2_odds_ratio_pooled``) and CIs remain unsmoothed. Pass
+        ``smoothing=False`` for strictly unsmoothed single-CpG inference.
     unite : bool
         If True (default), test only CpG sites covered in every sample
         (intersection / inner join).
@@ -3238,7 +3652,7 @@ def empirical_fdr_for_dmc(
     n_jobs: int = 1,
     sep_fallback: bool = False,
     sep_threshold: float = 0.9,
-    smoothing: bool = False,
+    smoothing: bool = True,
     smoothing_span_bp: int = 500,
     **dmc_kwargs,
 ) -> pl.DataFrame:

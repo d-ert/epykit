@@ -499,7 +499,7 @@ def dmc(
     # so peak memory stays O(largest chromosome) end-to-end.
     materialize: bool = True,
     use_smoothed: bool = False,
-    smoothing: bool = False,
+    smoothing: bool = True,
     smoothing_span_bp: int = 500,
     # Opt-in canonical chromosome filter (since 1.2) ----------------------
     canonical_only: bool = False,
@@ -659,10 +659,14 @@ def dmc(
         of the ``resumable=True`` fingerprint. Default False keeps every
         partition; the contigs the store holds are unchanged either way.
     smoothing, smoothing_span_bp : bool, int
-        DSS-style per-sample count smoothing, an ``"lr"`` engine option:
-        each sample's raw counts are replaced by a uniform-box average over
-        the CpGs within ``+/-smoothing_span_bp // 2`` bp before the test.
-        Both are recorded in ``md.uns["dmc"]`` and part of the
+        Spatial-correlation-exact hybrid smoothing for the ``"lr"`` engine
+        (default ``True``): accumulates per-sample tricube-weighted arcsine
+        transforms over ``+/- smoothing_span_bp // 2`` bp, fits a
+        depth/methylation-trended Phipson-robust EB moderated-t test, applies
+        a focal bleed guard, and combines with the raw per-CpG LR test via
+        the Cauchy combination test. Effect sizes and CIs remain unsmoothed.
+        Pass ``smoothing=False`` for strictly single-CpG inference.
+        Both knobs are recorded in ``md.uns["dmc"]`` and part of the
         ``resumable=True`` fingerprint (the span only while smoothing is
         on). The other engines and the formula / contrast path do not read
         them.

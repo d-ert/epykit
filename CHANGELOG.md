@@ -6,8 +6,18 @@ SemVer (`MAJOR.MINOR.PATCH`).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Fixed DMC false-positive inflation and low WGBS power in `test="lr"`.**
+  - Replaced Smyth continuous-$\chi^2$ EB moderation in `dmc._score_finalize` (`dispersion="eb"`) with coverage-aware, methylation-stratified, Phipson-robust Beta-Binomial EB moderation (`_bb_robust_eb_dispersion`), preventing collapse to `d0 = inf` on bimodal WGBS counts. (`_smyth_eb_moderation` is retained unchanged for `glm` / `glm_contrast`.)
+  - Fixed one-group boundary dispersion handling so CpGs with one group fixed at 0% or 100% methylation still retain the other group's Pearson $\chi^2$ and degrees of freedom across all dispersion modes.
+  - Replaced the `smoothing=True` box-count path in `_run_lr` with a streaming spatial-correlation-exact tricube arcsine moderated-*t* test (with depth/methylation trended Winsorized Phipson-robust EB, focal bleed guard, and Liu & Xie Cauchy combination with raw per-CpG LR). Unsmoothed effect sizes (`mean_beta_*`, `meth_diff`, `log2_odds_ratio_pooled`) and CIs are preserved identically.
+  - Bumped DMC cache `variance_revision` to `"2026-12-bb-robust-eb-spatial-v4"`.
+  - Restored per-site adaptive $F$/$\chi^2$ switching in `_score_finalize` when `reference="adaptive"`.
+
 ### Changed
 
+- **Promoted `smoothing=True` to the default for binary `test="lr"` DMC calling** in `ep.tl.dmc()`, `process_chromosomes_dmc()`, `empirical_fdr_for_dmc()`, `DMCConfig`, and `epykit dmc` (opt out with `smoothing=False` / `--no-smoothing`). `call_dmr_tile_based` explicitly passes `smoothing=False`.
 - **Promoted `regional_gls` (`min_cpgs=3, n_perm=20`) to the default DMR caller in `ep.tl.dmr()` and `epykit dmr`.**
   Based on the 244-dataset EpiATLAS whole-genome human WGBS simulation benchmark (`Sim_data`) and the multi-omic *AKAP11*-KO cortical neuron validation (`Real_data/v2`, GSE263850), `method="regional_gls"` with `min_cpgs=3` and `n_perm=20` is now the default in both Python (`ep.tl.dmr`) and the CLI (`epykit dmr`), with metadata flags updated to `experimental=False, promoted=True`.
 - **Added `dmr_type` (`"hyper"` / `"hypo"` / `"mixed"`) to `regional_gls` output tables** (`md.uns["dmr"]` and `md.uns["dmr_candidates"]`) for full schema parity with `ep.pl.*`, `md.report()`, and `epykit dmr` CLI summaries.
